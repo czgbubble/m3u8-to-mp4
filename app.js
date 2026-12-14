@@ -1,7 +1,7 @@
-import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.2.0';
-import { createStreamingTransmuxer } from './transmuxer.js?v=1.2.0';
+import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.3.0';
+import { createStreamingTransmuxer } from './transmuxer.js?v=1.3.0';
 
-const APP_VERSION = 'v1.2.0';
+const APP_VERSION = 'v1.3.0';
 const SAMPLE_STREAM_URL = 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8';
 const MAX_SEGMENT_RETRIES = 3;
 const AUTO_PREVIEW_MAX_BYTES = 40 * 1024 * 1024; // 40 MB on desktop; always opt-in on iOS
@@ -368,7 +368,7 @@ function renderMediaSummary(mediaPlaylist) {
   dom.statSegments.textContent = `${total} 个`;
   dom.statDuration.textContent = formatDuration(mediaPlaylist.totalDuration);
   dom.statStreamType.textContent = mediaPlaylist.isLive ? '直播 / 滚动流' : '点播 VOD';
-  dom.statEngine.textContent = mediaPlaylist.isFmp4 ? 'fMP4 流式合并' : 'mux.js 流式封装';
+  dom.statEngine.textContent = mediaPlaylist.isFmp4 ? '转标准 MP4' : 'mux.js → 标准 MP4';
   dom.mediaFormatBadge.textContent = mediaPlaylist.isFmp4 ? 'fMP4 (.m4s)' : 'MPEG-TS (.ts)';
 
   dom.rangeStart.min = '1';
@@ -708,8 +708,15 @@ async function handleDownloadAndTransmux() {
     setProgress(100, 'MP4 封装完成', 'success');
     dom.metricEta.textContent = `耗时 ${totalElapsed}s`;
 
+    const modeLabel =
+      result.mode === 'muxjs-standard-mp4'
+        ? 'mux.js → 标准 MP4 (faststart)'
+        : result.mode === 'fmp4-standard-mp4'
+          ? 'fMP4 → 标准 MP4 (faststart)'
+          : 'fMP4 流式合并';
+
     appendLog(
-      `封装成功！模式：${result.mode === 'fmp4-passthrough' ? 'fMP4 流式合并' : 'mux.js 流式封装'}，最终大小：${formatBytes(mp4Blob.size)}，总耗时 ${totalElapsed} 秒。`
+      `封装成功！模式：${modeLabel}，最终大小：${formatBytes(mp4Blob.size)}，总耗时 ${totalElapsed} 秒。`
     );
 
     // Configure native <a download> link
@@ -732,13 +739,13 @@ async function handleDownloadAndTransmux() {
         showNotice(
           dom.resultIosHint,
           'info',
-          '已为你启用低内存模式并跳过自动预览。请直接点击上方「存到相册 / 分享」（选「存储视频」或「存储到“文件”」），或点击「下载 MP4 文件」。'
+          '已封装为标准 MP4（兼容 iPhone 相册）。点击上方「存到相册 / 分享」选择「存储视频」即可保存到相册，或选「存储到“文件”」。'
         );
       } else {
         showNotice(
           dom.resultIosHint,
           'info',
-          'iOS 浏览器不支持自动弹出下载，请直接点击上方「下载 MP4 文件」按钮保存。'
+          '已封装为标准 MP4。iOS 浏览器不支持自动弹出下载，请直接点击上方「下载 MP4 文件」按钮保存。'
         );
       }
     } else {

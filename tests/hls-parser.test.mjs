@@ -14,6 +14,7 @@ import {
   isMpegTs,
   transmuxToMp4Parts,
 } from '../transmuxer.js';
+import { createStandardMp4Builder } from '../mp4-standardizer.js';
 
 test('parseAttributes parses quoted commas and unquoted values', () => {
   const attrs = parseAttributes(
@@ -205,4 +206,136 @@ test('createStreamingTransmuxer compacts fMP4 segments into Blob batches', async
   assert.ok(result.blob instanceof Blob);
   assert.equal(result.blob.size, 28);
   assert.equal(result.parts.length, 2);
+});
+
+test('createStandardMp4Builder converts fMP4 init + moof/mdat into standard faststart MP4 without mvex', () => {
+  // Build a minimal fMP4 init (ftyp + moov with mux.js-style avc1 0x1111 + avcC 0x01) + moof + mdat
+  const mkBox = (type, ...payloads) => {
+    const size = 8 + payloads.reduce((a, p) => a + p.byteLength, 0);
+    const out = new Uint8Array(size);
+    new DataView(out.buffer).setUint32(0, size, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    let off = 8;
+    for (const p of payloads) {
+      out.set(p, off);
+      off += p.byteLength;
+    }
+    return out;
+  };
+
+  // Minimal avcC with mux.js bug (numOfSPS = 0x01 instead of 0xe1)
+  const avcC = mkBox('avcC', new Uint8Array([0x01, 0x64, 0x00, 0x1f, 0xff, 0x01, 0x00, 0x02, 0x67, 0x64, 0x01, 0x00, 0x02, 0x68, 0xee]));
+  const avc1Fixed = new Uint8Array(78);
+  avc1Fixed[7] = 1; // data_reference_index
+  avc1Fixed[24] = 0x02; avc1Fixed[25] = 0x80; // width 640
+  avc1Fixed[26] = 0x01; avc1Fixed[27] = 0x68; // height 360
+  avc1Fixed[74] = 0x00; avc1Fixed[75] = 0x18; // depth 24
+  avc1Fixed[76] = 0x11; avc1Fixed[77] = 0x11; // mux.js pre_defined quirk
+  const avc1 = mkBox('avc1', avc1Fixed, avcC);
+  const stsd = mkBox('stsd', new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), avc1);
+
+  const tkhdPayload = new Uint8Array(84);
+  const tkhdView = new DataView(tkhdPayload.buffer);
+  tkhdView.setUint32(12, 256, false); // trackId 256
+  tkhdView.setUint32(76, 640 << 16, false);
+  tkhdView.setUint32(80, 360 << 16, false);
+
+  const mdhdPayload = new Uint8Array(24);
+  const mdhdView = new DataView(mdhdPayload.buffer);
+  mdhdView.setUint32(12, 90000, false); // timescale
+  mdhdView.setUint16(20, 0x55c4, false);
+
+  const hdlrPayload = new Uint8Array(25);
+  hdlrPayload[8] = 'v'.charCodeAt(0);
+  hdlrPayload[9] = 'i'.charCodeAt(0);
+  hdlrPayload[10] = 'd'.charCodeAt(0);
+  hdlrPayload[11] = 'e'.charCodeAt(0);
+
+  const trak = mkBox(
+    'trak',
+    mkBox('tkhd', tkhdPayload),
+    mkBox(
+      'mdia',
+      mkBox('mdhd', mdhdPayload),
+      mkBox('hdlr', hdlrPayload),
+      mkBox('minf', mkBox('stbl', stsd))
+    )
+  );
+  const initMoov = mkBox('moov', trak, mkBox('mvex', mkBox('trex', new Uint8Array(24))));
+
+  // Build 1 fragment with 2 video samples (first keyframe, second non-sync)
+  const sample1 = new Uint8Array([0, 0, 0, 2, 0x65, 0x88]);
+  const sample2 = new Uint8Array([0, 0, 0, 2, 0x41, 0x9a]);
+  const tfhd = mkBox('tfhd', new Uint8Array([0, 0, 0, 0, 0, 0, 1, 0])); // trackId 256
+  // trun: flags = 0x000f01 (data_offset + duration + size + flags + cto)
+  const trunBody = new Uint8Array(12 + 2 * 16);
+  const tv = new DataView(trunBody.buffer);
+  tv.setUint32(0, 0x00000f01, false);
+  tv.setUint32(4, 2, false); // sample_count
+  // Sample 1: dur=3000, size=6, flags=0x02000000 (sync), cto=0
+  tv.setUint32(12, 3000, false);
+  tv.setUint32(16, sample1.byteLength, false);
+  tv.setUint32(20, 0x02000000, false);
+  tv.setInt32(24, 0, false);
+  // Sample 2: dur=3000, size=6, flags=0x01010000 (non-sync), cto=3000
+  tv.setUint32(28, 3000, false);
+  tv.setUint32(32, sample2.byteLength, false);
+  tv.setUint32(36, 0x01010000, false);
+  tv.setInt32(40, 3000, false);
+
+  const mfhd = mkBox('mfhd', new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]));
+  const trafMeasure = mkBox('traf', tfhd, mkBox('trun', trunBody));
+  const moofSize = 8 + mfhd.byteLength + trafMeasure.byteLength;
+  tv.setInt32(8, moofSize + 8, false); // data_offset -> mdat payload
+
+  const moof = mkBox('moof', mfhd, mkBox('traf', tfhd, mkBox('trun', trunBody)));
+  const mdat = mkBox('mdat', sample1, sample2);
+  const fragment = new Uint8Array(moof.byteLength + mdat.byteLength);
+  fragment.set(moof, 0);
+  fragment.set(mdat, moof.byteLength);
+
+  const builder = createStandardMp4Builder({ compactToBlobs: false });
+  builder.feedInitSegment(initMoov);
+  builder.feedFragment(fragment);
+  const res = builder.finish();
+
+  const full = new Uint8Array(res.totalBytes);
+  let off = 0;
+  for (const p of res.parts) {
+    full.set(p, off);
+    off += p.byteLength;
+  }
+
+  // Verify top-level box order: ftyp -> moov -> mdat (faststart, non-fragmented)
+  const view = new DataView(full.buffer);
+  const boxTypes = [];
+  let pos = 0;
+  while (pos + 8 <= full.byteLength) {
+    const sz = view.getUint32(pos, false);
+    const t = String.fromCharCode(full[pos + 4], full[pos + 5], full[pos + 6], full[pos + 7]);
+    boxTypes.push({ type: t, start: pos, size: sz });
+    pos += sz;
+  }
+  assert.deepEqual(
+    boxTypes.map((b) => b.type),
+    ['ftyp', 'moov', 'mdat']
+  );
+
+  // Ensure moov has NO mvex and has sanitized avc1/avcC
+  const moovBuf = Buffer.from(full.subarray(boxTypes[1].start, boxTypes[1].start + boxTypes[1].size));
+  assert.equal(moovBuf.indexOf('mvex'), -1);
+  assert.notEqual(moovBuf.indexOf('stss'), -1);
+  assert.notEqual(moovBuf.indexOf('ctts'), -1);
+
+  const avc1Pos = moovBuf.indexOf('avc1') - 4;
+  assert.equal(moovBuf[avc1Pos + 84], 0xff);
+  assert.equal(moovBuf[avc1Pos + 85], 0xff);
+
+  const avcCPos = moovBuf.indexOf('avcC') - 4;
+  assert.equal(moovBuf[avcCPos + 8 + 5], 0xe1);
+
+  // Verify mdat contains exact sample1 + sample2 bytes
+  const mdatStart = boxTypes[2].start + 8;
+  assert.deepEqual(full.subarray(mdatStart, mdatStart + 6), sample1);
+  assert.deepEqual(full.subarray(mdatStart + 6, mdatStart + 12), sample2);
 });

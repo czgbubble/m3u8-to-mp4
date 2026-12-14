@@ -1,10 +1,13 @@
 /**
- * Client-side HLS segment transmuxer powered by mux.js.
- * Supports low-memory incremental streaming transmuxing (download + transmux + release
- * per segment) as well as batch transmuxing for MPEG-TS (.ts) / ADTS AAC and fMP4 (.m4s).
+ * Client-side HLS segment transmuxer powered by mux.js + standard non-fragmented MP4 builder.
+ * Converts MPEG-TS (.ts) / ADTS AAC and fMP4 (.m4s) HLS segments directly into a
+ * standard faststart MP4 (ftyp + moov + mdat) compatible with iOS Photos ("Save Video"),
+ * QuickTime, Safari, and desktop/mobile players, while keeping peak RAM minimal.
  */
 
-const DEFAULT_BLOB_BATCH_BYTES = 8 * 1024 * 1024; // Flush JS heap chunks into Blob every 8 MB
+import { createStandardMp4Builder } from './mp4-standardizer.js?v=1.3.0';
+
+const DEFAULT_BLOB_BATCH_BYTES = 4 * 1024 * 1024;
 
 /**
  * Inspect initial bytes of a segment to detect ISO BMFF (fMP4/MP4) boxes.
@@ -15,6 +18,35 @@ export function isIsoBmff(bytes) {
   if (!bytes || bytes.byteLength < 8) return false;
   const boxType = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
   return boxType === 'ftyp' || boxType === 'styp' || boxType === 'moof' || boxType === 'moov';
+}
+
+/**
+ * Check whether an init segment buffer contains a `moov` box.
+ * @param {Uint8Array | null} bytes
+ * @returns {boolean}
+ */
+function hasMoovBox(bytes) {
+  if (!bytes || bytes.byteLength < 16) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 0;
+  while (pos + 8 <= bytes.byteLength) {
+    let size = view.getUint32(pos, false);
+    const type = String.fromCharCode(
+      bytes[pos + 4],
+      bytes[pos + 5],
+      bytes[pos + 6],
+      bytes[pos + 7]
+    );
+    if (type === 'moov') return true;
+    if (size === 0) break;
+    if (size === 1) {
+      if (pos + 16 > bytes.byteLength) break;
+      size = view.getUint32(pos + 8, false) * 0x100000000 + view.getUint32(pos + 12, false);
+    }
+    if (size < 8) break;
+    pos += size;
+  }
+  return false;
 }
 
 /**
@@ -55,17 +87,9 @@ function resolveTransmuxerCtor(muxLib) {
 }
 
 /**
- * Create a streaming incremental transmuxer that consumes one segment at a time
- * and periodically compacts Uint8Array chunks into Blobs to minimize JS heap pressure
- * (critical for iOS Safari / WKWebView memory limits).
- *
- * @param {Object} [options]
- * @param {Uint8Array | null} [options.initMapData]
- * @param {boolean} [options.isFmp4]
- * @param {any} [options.muxLib]
- * @param {(msg: string) => void} [options.onLog]
- * @param {number} [options.blobBatchBytes]
- * @param {boolean} [options.compactToBlobs]
+ * Create a streaming incremental transmuxer that consumes one segment at a time,
+ * converts it into standard non-fragmented MP4 (compatible with iOS Photos), and
+ * periodically compacts payload chunks into Blobs to minimize JS heap pressure.
  */
 export function createStreamingTransmuxer({
   initMapData = null,
@@ -75,11 +99,12 @@ export function createStreamingTransmuxer({
   blobBatchBytes = DEFAULT_BLOB_BATCH_BYTES,
   compactToBlobs = typeof Blob === 'function',
 } = {}) {
-  let mode = null; // 'fmp4-passthrough' | 'muxjs-transmux'
+  let mode = null; // 'muxjs-standard-mp4' | 'fmp4-standard-mp4' | 'fmp4-passthrough'
   let transmuxer = null;
-  let hasInitSegment = false;
+  let mp4Builder = null;
   let pendingInitMap = initMapData;
 
+  // Fallback passthrough state (only used if raw fMP4 lacks a moov init box)
   let pendingChunks = [];
   let pendingBytes = 0;
   let outputParts = [];
@@ -88,7 +113,7 @@ export function createStreamingTransmuxer({
 
   const trackInfo = { hasVideo: false, hasAudio: false };
 
-  function flushPendingToBlob(force = false) {
+  function flushPassthroughToBlob(force = false) {
     if (!compactToBlobs || pendingChunks.length === 0) return;
     if (!force && pendingBytes < blobBatchBytes) return;
     outputParts.push(new Blob(pendingChunks, { type: 'video/mp4' }));
@@ -96,14 +121,14 @@ export function createStreamingTransmuxer({
     pendingBytes = 0;
   }
 
-  function appendOutputChunk(chunk) {
+  function appendPassthroughChunk(chunk) {
     if (!chunk || chunk.byteLength === 0) return;
     totalBytes += chunk.byteLength;
     if (compactToBlobs) {
       pendingChunks.push(chunk);
       pendingBytes += chunk.byteLength;
       if (pendingBytes >= blobBatchBytes) {
-        flushPendingToBlob(true);
+        flushPassthroughToBlob(true);
       }
     } else {
       outputParts.push(chunk);
@@ -117,32 +142,50 @@ export function createStreamingTransmuxer({
       (!isMpegTs(firstSegment) && isIsoBmff(firstSegment));
 
     if (looksLikeFmp4) {
-      mode = 'fmp4-passthrough';
       trackInfo.hasVideo = true;
       trackInfo.hasAudio = true;
-      if (onLog) onLog('检测到 fMP4 分片格式，启用流式无损合并...');
+
+      if (hasMoovBox(pendingInitMap) || hasMoovBox(firstSegment)) {
+        mode = 'fmp4-standard-mp4';
+        if (onLog) onLog('检测到 fMP4 分片流，启用流式转标准 MP4（兼容 iOS 相册）...');
+        mp4Builder = createStandardMp4Builder({ blobBatchBytes, compactToBlobs });
+        if (pendingInitMap && pendingInitMap.byteLength > 0) {
+          mp4Builder.feedInitSegment(pendingInitMap);
+        }
+        pendingInitMap = null;
+        return;
+      }
+
+      mode = 'fmp4-passthrough';
+      if (onLog) onLog('检测到 fMP4 分片格式，执行流式无损合并...');
       if (pendingInitMap && pendingInitMap.byteLength > 0) {
-        appendOutputChunk(pendingInitMap);
-        hasInitSegment = true;
+        appendPassthroughChunk(pendingInitMap);
       }
       pendingInitMap = null;
       return;
     }
 
-    mode = 'muxjs-transmux';
+    mode = 'muxjs-standard-mp4';
     const Transmuxer = resolveTransmuxerCtor(muxLib);
-    if (onLog) onLog('启用 mux.js 边下边封装模式（低内存占用）...');
+    if (onLog) onLog('启用 mux.js 边下边封装 → 标准 MP4 模式（兼容 iOS 相册）...');
 
+    mp4Builder = createStandardMp4Builder({ blobBatchBytes, compactToBlobs });
+    // remux: false emits video and audio tracks independently so segments missing
+    // audio packets (despite PMT declaration) are never silently dropped;
+    // mp4Builder merges all emitted tracks into one standard MP4 cleanly.
     transmuxer = new Transmuxer({
-      remux: true,
+      remux: false,
       keepOriginalTimestamps: false,
     });
 
+    let lastLoggedTrackKey = '';
     transmuxer.on('trackinfo', (info) => {
       if (info) {
         trackInfo.hasVideo = Boolean(info.hasVideo);
         trackInfo.hasAudio = Boolean(info.hasAudio);
-        if (onLog) {
+        const key = `${trackInfo.hasVideo}-${trackInfo.hasAudio}`;
+        if (onLog && key !== lastLoggedTrackKey) {
+          lastLoggedTrackKey = key;
           const tracks = [];
           if (trackInfo.hasVideo) tracks.push('视频(H.264)');
           if (trackInfo.hasAudio) tracks.push('音频(AAC)');
@@ -152,23 +195,17 @@ export function createStreamingTransmuxer({
     });
 
     transmuxer.on('data', (segment) => {
-      // mux.js CoalesceStream allocates fresh Uint8Arrays per flush, so no extra copy is needed
-      if (!hasInitSegment && segment.initSegment && segment.initSegment.byteLength > 0) {
-        appendOutputChunk(segment.initSegment);
-        hasInitSegment = true;
+      if (!mp4Builder) return;
+      if (segment.initSegment && segment.initSegment.byteLength > 0) {
+        mp4Builder.feedInitSegment(segment.initSegment);
       }
       if (segment.data && segment.data.byteLength > 0) {
-        appendOutputChunk(segment.data);
+        mp4Builder.feedFragment(segment.data);
       }
     });
   }
 
   return {
-    /**
-     * Push one ordered segment into the streaming transmuxer.
-     * Caller can drop its reference to `segment` immediately after this call.
-     * @param {Uint8Array} segment
-     */
     pushSegment(segment) {
       if (disposed) {
         throw new Error('Transmuxer 已被释放。');
@@ -180,34 +217,52 @@ export function createStreamingTransmuxer({
       }
 
       if (mode === 'fmp4-passthrough') {
-        appendOutputChunk(segment);
+        appendPassthroughChunk(segment);
+      } else if (mode === 'fmp4-standard-mp4') {
+        mp4Builder.feedFragment(segment);
       } else {
         transmuxer.push(segment);
         transmuxer.flush();
       }
     },
 
-    /**
-     * Finalize transmuxing, release internal buffers, and return the final MP4 Blob / parts.
-     */
     finish() {
       if (disposed) {
         throw new Error('Transmuxer 已被释放。');
       }
 
-      flushPendingToBlob(true);
-
-      // Drop mux.js pipeline references immediately to free memory before constructing final Blob
       transmuxer = null;
       pendingInitMap = null;
+
+      if (mode === 'muxjs-standard-mp4' || mode === 'fmp4-standard-mp4') {
+        const builder = mp4Builder;
+        mp4Builder = null;
+        disposed = true;
+
+        if (!builder || !builder.hasSamples()) {
+          if (builder) builder.dispose();
+          throw new Error(
+            'mux.js 未能输出有效的 MP4 数据。可能原因：视频编码不是 H.264（例如 H.265/HEVC），或音频不是 AAC，或分片数据损坏。'
+          );
+        }
+
+        const res = builder.finish();
+        return {
+          blob: res.blob,
+          parts: res.parts,
+          totalBytes: res.totalBytes,
+          mode,
+          trackInfo,
+        };
+      }
+
+      flushPassthroughToBlob(true);
       pendingChunks = [];
       pendingBytes = 0;
 
-      if (totalBytes === 0 || (mode === 'muxjs-transmux' && !hasInitSegment)) {
+      if (totalBytes === 0) {
         outputParts = [];
-        throw new Error(
-          'mux.js 未能输出有效的 MP4 数据。可能原因：视频编码不是 H.264（例如 H.265/HEVC），或音频不是 AAC，或分片数据损坏。'
-        );
+        throw new Error('未能输出有效的 MP4 数据。');
       }
 
       const parts = outputParts;
@@ -226,12 +281,13 @@ export function createStreamingTransmuxer({
       };
     },
 
-    /**
-     * Immediately drop all internal buffers (e.g., on abort or error).
-     */
     dispose() {
       disposed = true;
       transmuxer = null;
+      if (mp4Builder) {
+        mp4Builder.dispose();
+        mp4Builder = null;
+      }
       pendingInitMap = null;
       pendingChunks = [];
       pendingBytes = 0;
@@ -242,7 +298,6 @@ export function createStreamingTransmuxer({
 
 /**
  * Batch helper: transmux an ordered list of segment Uint8Arrays into MP4 parts.
- * Nulls processed segment slots if mutable array is passed to reduce peak memory.
  */
 export async function transmuxToMp4Parts({
   segments,
