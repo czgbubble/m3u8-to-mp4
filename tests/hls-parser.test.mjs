@@ -22,6 +22,7 @@ import {
   extractRotationFromMatrix,
   extractVideoDescription,
   selectH264CodecCandidates,
+  selectHevcCodecCandidates,
 } from '../video-compressor.js';
 
 test('parseAttributes parses quoted commas and unquoted values', () => {
@@ -383,10 +384,14 @@ test('video-compressor helpers compute rotation, even scaled dimensions, bitrate
   });
   assert.ok(Math.abs(est - 20 * 1024 * 1024) < 1.5 * 1024 * 1024);
 
-  // Codec level selection
+  // Codec level selection (H.264 & HEVC)
   assert.equal(selectH264CodecCandidates(1280, 720)[0], 'avc1.64001f');
   assert.equal(selectH264CodecCandidates(1920, 1080)[0], 'avc1.640028');
   assert.equal(selectH264CodecCandidates(3840, 2160)[0], 'avc1.640033');
+  assert.equal(selectH264CodecCandidates(1280, 720, { preferBaseline: true })[0], 'avc1.42c01f');
+  assert.equal(selectHevcCodecCandidates(1280, 720)[0], 'hvc1.1.6.L93.B0');
+  assert.equal(selectHevcCodecCandidates(1920, 1080)[0], 'hvc1.1.6.L120.B0');
+  assert.equal(selectHevcCodecCandidates(3840, 2160)[0], 'hvc1.1.6.L150.B0');
 });
 
 test('vendored mp4-muxer.mjs imports cleanly and exposes Muxer and ArrayBufferTarget', async () => {

@@ -5,9 +5,9 @@ import {
   estimateOutputBytes,
   inspectVideoFile,
   isWebCodecsSupported,
-} from './video-compressor.js?v=1.4.4';
+} from './video-compressor.js?v=1.5.0';
 
-const APP_VERSION = 'v1.4.4';
+const APP_VERSION = 'v1.5.0';
 const AUTO_PREVIEW_MAX_BYTES = 40 * 1024 * 1024;
 
 let mp4boxPromise = null;
@@ -28,7 +28,7 @@ function loadMP4Box() {
 
   mp4boxPromise = new Promise((resolve, reject) => {
     const script = document.createElement('script');
-    script.src = './vendor/mp4box.all.min.js?v=1.4.4';
+    script.src = './vendor/mp4box.all.min.js?v=1.5.0';
     script.async = true;
     script.onload = () => {
       const resolved = resolveGlobalMP4Box();
@@ -50,7 +50,7 @@ function loadMP4Box() {
 
 function loadMp4Muxer() {
   if (!mp4MuxerPromise) {
-    mp4MuxerPromise = import('./vendor/mp4-muxer.mjs?v=1.4.4');
+    mp4MuxerPromise = import('./vendor/mp4-muxer.mjs?v=1.5.0');
   }
   return mp4MuxerPromise;
 }
@@ -88,6 +88,7 @@ export function initCompressorUI({
     bitrateValueLabel: document.getElementById('compress-bitrate-label'),
     estimateHint: document.getElementById('compress-estimate-hint'),
 
+    codecSelect: document.getElementById('compress-codec'),
     resolutionSelect: document.getElementById('compress-resolution'),
     audioSelect: document.getElementById('compress-audio-mode'),
     startBtn: document.getElementById('compress-start-btn'),
@@ -182,6 +183,7 @@ export function initCompressorUI({
     dom.modeBitrateBtn.disabled = busy;
     dom.targetMbInput.disabled = busy;
     dom.bitrateSlider.disabled = busy;
+    if (dom.codecSelect) dom.codecSelect.disabled = busy;
     dom.resolutionSelect.disabled = busy;
     dom.audioSelect.disabled = busy;
     dom.startBtn.disabled = busy;
@@ -350,6 +352,7 @@ export function initCompressorUI({
     const targetVideoBitrate = getActiveTargetVideoBitrateBps();
     const maxShortSide = Number.parseInt(dom.resolutionSelect.value, 10) || 0;
     const keepAudio = dom.audioSelect.value === 'copy' && Boolean(state.meta.audioTrack?.muxerCodec);
+    const codecPreference = dom.codecSelect ? dom.codecSelect.value : 'hevc';
 
     const estBytes = estimateOutputBytes({
       videoBitrateBps: targetVideoBitrate,
@@ -370,7 +373,7 @@ export function initCompressorUI({
     dom.metricEst.textContent = `~${formatBytes(estBytes)}`;
     dom.metricEta.textContent = '-';
 
-    appendLog(`版本：${APP_VERSION} · 启动 WebCodecs 硬件压缩`);
+    appendLog(`版本：${APP_VERSION} · 启动 WebCodecs 硬件压缩（偏好：${codecPreference}）`);
 
     try {
       const [MP4Box, Mp4Muxer] = await Promise.all([loadMP4Box(), loadMp4Muxer()]);
@@ -380,6 +383,7 @@ export function initCompressorUI({
         targetVideoBitrate,
         maxShortSide,
         keepAudio,
+        codecPreference,
         MP4Box,
         Mp4Muxer,
         signal: abortController.signal,
@@ -409,7 +413,8 @@ export function initCompressorUI({
       setProgress(100, '视频压缩完成', 'success');
       dom.metricEta.textContent = `耗时 ${res.elapsedSec.toFixed(1)}s`;
 
-      dom.resultTitle.textContent = `压缩完成 · ${summaryDelta}`;
+      const codecBadge = res.codec?.startsWith('hv') ? 'H.265' : 'H.264';
+      dom.resultTitle.textContent = `压缩完成（${codecBadge}）· ${summaryDelta}`;
       dom.resultMeta.textContent = `${formatBytes(res.originalSize)} → ${formatBytes(res.compressedSize)} · ${state.outputFilename} · 耗时 ${res.elapsedSec.toFixed(1)}s`;
 
       dom.saveLink.href = state.mp4ObjectUrl;

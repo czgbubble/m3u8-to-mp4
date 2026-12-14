@@ -90,8 +90,6 @@ export function estimateOutputBytes({
 
 /**
  * Choose appropriate H.264 codec profile/level candidates for a given resolution.
- * On iOS WebKit, Constrained Baseline (42c0/4200) avoids known High/Main profile
- * encoder stalls and errors while remaining 100% compatible with iOS Photos.
  */
 export function selectH264CodecCandidates(width, height, { preferBaseline = false } = {}) {
   const pixels = width * height;
@@ -111,6 +109,24 @@ export function selectH264CodecCandidates(width, height, { preferBaseline = fals
   return preferBaseline
     ? ['avc1.42c033', 'avc1.4d4033', 'avc1.640033', 'avc1.640034', 'avc1.64002a']
     : ['avc1.640033', 'avc1.640034', 'avc1.4d4033', 'avc1.42c033', 'avc1.64002a'];
+}
+
+/**
+ * Choose appropriate H.265 / HEVC (hvc1) codec strings for a given resolution.
+ * Uses Main Profile (1.6) with hvc1 tag for native Apple QuickTime / iOS Photos support.
+ */
+export function selectHevcCodecCandidates(width, height) {
+  const pixels = width * height;
+  if (pixels <= 921_600) {
+    // Up to 720p (Level 3.1 = 93)
+    return ['hvc1.1.6.L93.B0', 'hvc1.1.6.L120.B0', 'hev1.1.6.L93.B0'];
+  }
+  if (pixels <= 2_073_600) {
+    // Up to 1080p (Level 4.0/4.1 = 120/123)
+    return ['hvc1.1.6.L120.B0', 'hvc1.1.6.L123.B0', 'hev1.1.6.L120.B0'];
+  }
+  // Above 1080p / 4K (Level 5.0/5.1 = 150/153)
+  return ['hvc1.1.6.L150.B0', 'hvc1.1.6.L153.B0', 'hev1.1.6.L150.B0'];
 }
 
 /**
@@ -325,35 +341,86 @@ export async function inspectVideoFile(file, MP4Box, signal = null) {
   return await buildMetadataFromInfo(file, mp4file, info, MP4Box);
 }
 
-function isIOSUserAgent() {
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
-  return /iPad|iPhone|iPod/i.test(ua) || (typeof navigator !== 'undefined' && navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-}
-
 /**
- * Negotiate a supported H.264 VideoEncoder configuration for the target dimensions & bitrate.
+ * Negotiate a supported VideoEncoder configuration for the requested codec preference
+ * ('hevc' | 'h264-high' | 'h264-baseline'), enabling latencyMode: 'quality' and VBR
+ * when supported, with automatic fallback from HEVC -> H.264 High -> Baseline.
  */
-async function negotiateEncoderConfig({ width, height, bitrate, framerate, preferBaseline }) {
-  const candidates = selectH264CodecCandidates(width, height, { preferBaseline });
+async function negotiateEncoderConfig({
+  width,
+  height,
+  bitrate,
+  framerate,
+  codecPreference = 'hevc',
+}) {
+  const plan = [];
+  if (codecPreference === 'hevc') {
+    for (const c of selectHevcCodecCandidates(width, height)) {
+      plan.push({ codec: c, muxerCodec: 'hevc' });
+    }
+    for (const c of selectH264CodecCandidates(width, height, { preferBaseline: false })) {
+      plan.push({ codec: c, muxerCodec: 'avc' });
+    }
+  } else if (codecPreference === 'h264-baseline') {
+    for (const c of selectH264CodecCandidates(width, height, { preferBaseline: true })) {
+      plan.push({ codec: c, muxerCodec: 'avc' });
+    }
+  } else {
+    // 'h264-high'
+    for (const c of selectH264CodecCandidates(width, height, { preferBaseline: false })) {
+      plan.push({ codec: c, muxerCodec: 'avc' });
+    }
+  }
+
   const hwModes = ['prefer-hardware', 'no-preference'];
+  const safeFps = Math.min(60, Math.max(1, Math.round(framerate || 30)));
 
   for (const hardwareAcceleration of hwModes) {
-    for (const codec of candidates) {
+    for (const item of plan) {
+      const formatExtra =
+        item.muxerCodec === 'hevc' ? { hevc: { format: 'hevc' } } : { avc: { format: 'avc' } };
       const baseConfig = {
-        codec,
+        codec: item.codec,
         width,
         height,
         bitrate,
-        framerate: Math.min(60, Math.max(1, Math.round(framerate || 30))),
+        framerate: safeFps,
         hardwareAcceleration,
-        avc: { format: 'avc' },
+        ...formatExtra,
       };
 
-      for (const cfg of [{ ...baseConfig, bitrateMode: 'variable' }, baseConfig]) {
+      const variants = [
+        { ...baseConfig, latencyMode: 'quality', bitrateMode: 'variable' },
+        { ...baseConfig, latencyMode: 'quality' },
+        { ...baseConfig, bitrateMode: 'variable' },
+        baseConfig,
+      ];
+
+      // Some browsers omit/reject the `hevc` sub-object while defaulting to hvcC format
+      if (item.muxerCodec === 'hevc') {
+        const bareHevc = {
+          codec: item.codec,
+          width,
+          height,
+          bitrate,
+          framerate: safeFps,
+          hardwareAcceleration,
+        };
+        variants.push(
+          { ...bareHevc, latencyMode: 'quality', bitrateMode: 'variable' },
+          bareHevc
+        );
+      }
+
+      for (const cfg of variants) {
         try {
           const support = await VideoEncoder.isConfigSupported(cfg);
           if (support && support.supported) {
-            return support.config || cfg;
+            return {
+              config: support.config || cfg,
+              muxerCodec: item.muxerCodec,
+              fellBackFromHevc: codecPreference === 'hevc' && item.muxerCodec !== 'hevc',
+            };
           }
         } catch {
           // Try next candidate
@@ -363,7 +430,7 @@ async function negotiateEncoderConfig({ width, height, bitrate, framerate, prefe
   }
 
   throw new Error(
-    `当前浏览器不支持将视频编码为 ${width}×${height} 的 H.264 格式，请尝试降低目标分辨率后重试。`
+    `当前浏览器不支持将视频编码为 ${width}×${height} 的 MP4 格式，请尝试切换编码格式或降低分辨率后重试。`
   );
 }
 
@@ -383,6 +450,7 @@ export async function compressVideoFile({
   targetVideoBitrate,
   maxShortSide = 0,
   keepAudio = true,
+  codecPreference = 'hevc',
   MP4Box,
   Mp4Muxer,
   signal = null,
@@ -436,18 +504,23 @@ export async function compressVideoFile({
   }
   const activeDecoderConfig = decSupport.config || rawDecoderConfig;
 
-  // Negotiate encoder config (prefer Constrained Baseline on iOS WebKit to avoid High profile bugs)
-  const encoderConfig = await negotiateEncoderConfig({
+  // Negotiate encoder config (HEVC -> H.264 High -> Baseline depending on preference)
+  const negotiated = await negotiateEncoderConfig({
     width: targetWidth,
     height: targetHeight,
     bitrate: targetVideoBitrate,
     framerate: videoTrack.frameRate,
-    preferBaseline: isIOSUserAgent(),
+    codecPreference,
   });
+  const encoderConfig = negotiated.config;
+  const muxerVideoCodec = negotiated.muxerCodec;
 
   if (onLog) {
+    if (negotiated.fellBackFromHevc) {
+      onLog('提示：当前浏览器不支持 H.265(HEVC) 硬件编码，已自动回退为 H.264 High 高画质模式。');
+    }
     onLog(
-      `编码器就绪：${encoderConfig.codec} (${encoderConfig.hardwareAcceleration || 'default'})`
+      `编码器就绪：${encoderConfig.codec} (${encoderConfig.hardwareAcceleration || 'default'}${encoderConfig.latencyMode ? ` · ${encoderConfig.latencyMode}` : ''}${encoderConfig.bitrateMode ? ` · ${encoderConfig.bitrateMode}` : ''})`
     );
   }
 
@@ -460,7 +533,7 @@ export async function compressVideoFile({
   const muxer = new Mp4Muxer.Muxer({
     target,
     video: {
-      codec: 'avc',
+      codec: muxerVideoCodec,
       width: targetWidth,
       height: targetHeight,
       rotation: videoTrack.rotation,
@@ -485,7 +558,8 @@ export async function compressVideoFile({
   let audioMetaSent = false;
 
   const totalVideoSamples = Math.max(1, videoTrack.sampleCount);
-  const keyFrameInterval = Math.max(15, Math.round((videoTrack.frameRate || 30) * 2));
+  // 5-second keyframe interval allocates far more bits to visual detail than 2-second GOP
+  const keyFrameInterval = Math.max(30, Math.round((videoTrack.frameRate || 30) * 5));
 
   // Lazy reusable resize canvas (used when scaling OR when decoded frame dims differ from target)
   let resizeCanvas = null;
@@ -503,10 +577,91 @@ export async function compressVideoFile({
     }
   };
 
+  // Track input PTS queue to cleanly support B-frame out-of-order output (HEVC / H.264 High)
+  const inputPtsQueue = [];
+  const pendingEncodedProbe = [];
+  let probeResolved = false;
+  let hasBFrames = false;
+  let bFrameDtsShiftUs = 0;
+  let lastMuxedDtsUs = -1;
+
+  const writeEncodedChunkToMuxer = (data, type, ptsUs, durationUs, metaObj, rawDtsUs) => {
+    if (!hasBFrames) {
+      const safeTs = Math.max(lastMuxedDtsUs >= 0 ? lastMuxedDtsUs : 0, ptsUs);
+      lastMuxedDtsUs = safeTs;
+      muxer.addVideoChunkRaw(data, type, safeTs, durationUs, metaObj, 0);
+      return;
+    }
+
+    const shiftedDts = Math.max(
+      lastMuxedDtsUs >= 0 ? lastMuxedDtsUs : 0,
+      Math.max(0, rawDtsUs - bFrameDtsShiftUs)
+    );
+    const safePts = Math.max(shiftedDts, ptsUs);
+    const cto = safePts - shiftedDts;
+    lastMuxedDtsUs = shiftedDts;
+    muxer.addVideoChunkRaw(data, type, safePts, durationUs, metaObj, cto);
+  };
+
+  const flushEncodedProbe = () => {
+    if (probeResolved || pendingEncodedProbe.length === 0) return;
+    probeResolved = true;
+
+    let maxNegCto = 0;
+    let prevPts = -1;
+    for (const item of pendingEncodedProbe) {
+      if (prevPts >= 0 && item.ptsUs < prevPts) {
+        hasBFrames = true;
+      }
+      prevPts = item.ptsUs;
+      if (item.rawDtsUs > item.ptsUs) {
+        maxNegCto = Math.max(maxNegCto, item.rawDtsUs - item.ptsUs);
+      }
+    }
+
+    if (hasBFrames) {
+      const frameDurUs = Math.round(1_000_000 / Math.max(1, videoTrack.frameRate || 30));
+      bFrameDtsShiftUs = maxNegCto + frameDurUs * 2;
+      if (onLog) onLog('检测到 B 帧重排输出，自动启用标准 CTTS 时间戳对齐。');
+    }
+
+    for (const item of pendingEncodedProbe) {
+      writeEncodedChunkToMuxer(
+        item.data,
+        item.type,
+        item.ptsUs,
+        item.durationUs,
+        item.metaObj,
+        item.rawDtsUs
+      );
+    }
+    pendingEncodedProbe.length = 0;
+  };
+
   const encoder = new VideoEncoder({
     output: (chunk, chunkMeta) => {
       try {
-        muxer.addVideoChunk(chunk, chunkMeta);
+        const ptsUs = Math.max(0, chunk.timestamp);
+        const durationUs = Math.max(1, chunk.duration || Math.round(1_000_000 / Math.max(1, videoTrack.frameRate || 30)));
+        const rawDtsUs = inputPtsQueue.length > 0 ? inputPtsQueue.shift() : ptsUs;
+        const data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+
+        if (!probeResolved) {
+          pendingEncodedProbe.push({
+            data,
+            type: chunk.type,
+            ptsUs,
+            durationUs,
+            metaObj: chunkMeta,
+            rawDtsUs,
+          });
+          if (pendingEncodedProbe.length >= 10) {
+            flushEncodedProbe();
+          }
+        } else {
+          writeEncodedChunkToMuxer(data, chunk.type, ptsUs, durationUs, chunkMeta, rawDtsUs);
+        }
         encodedCount++;
       } catch (err) {
         if (!fatalError) fatalError = err;
@@ -547,6 +702,7 @@ export async function compressVideoFile({
           forceNextKeyFrame = false;
           decodedCount++;
 
+          const frameTs = Math.max(0, frame.timestamp);
           const frameW = frame.displayWidth || frame.codedWidth;
           const frameH = frame.displayHeight || frame.codedHeight;
           const mustDraw = needsResize || frameW !== targetWidth || frameH !== targetHeight;
@@ -555,15 +711,17 @@ export async function compressVideoFile({
             ensureResizeCanvas();
             resizeCtx.drawImage(frame, 0, 0, targetWidth, targetHeight);
             const resized = new VideoFrame(resizeCanvas, {
-              timestamp: Math.max(0, frame.timestamp),
+              timestamp: frameTs,
               duration: frame.duration ?? undefined,
             });
             try {
+              inputPtsQueue.push(frameTs);
               encoder.encode(resized, { keyFrame });
             } finally {
               resized.close();
             }
           } else {
+            inputPtsQueue.push(frameTs);
             encoder.encode(frame, { keyFrame });
           }
         } catch (err) {
@@ -827,6 +985,7 @@ export async function compressVideoFile({
     if (fatalError) throw fatalError;
     await encoder.flush();
     encoder.close();
+    flushEncodedProbe();
 
     if (fatalError) throw fatalError;
     if (encodedCount === 0) {
@@ -839,7 +998,7 @@ export async function compressVideoFile({
 
     if (onLog) {
       onLog(
-        `压缩完成！输出 ${encodedCount} 帧视频${canKeepAudio ? ` + ${audioPassedCount} 帧原音轨` : ''}${recoveryCount > 0 ? `（自动容错跳过 ${recoveryCount} 处坏帧）` : ''}，耗时 ${elapsedSec.toFixed(1)} 秒。`
+        `压缩完成！编码：${encoderConfig.codec}，输出 ${encodedCount} 帧视频${canKeepAudio ? ` + ${audioPassedCount} 帧原音轨` : ''}${recoveryCount > 0 ? `（自动容错跳过 ${recoveryCount} 处坏帧）` : ''}，耗时 ${elapsedSec.toFixed(1)} 秒。`
       );
     }
 
@@ -849,6 +1008,7 @@ export async function compressVideoFile({
       compressedSize: mp4Blob.size,
       videoFrames: encodedCount,
       audioFrames: audioPassedCount,
+      codec: encoderConfig.codec,
       width: targetWidth,
       height: targetHeight,
       elapsedSec,
