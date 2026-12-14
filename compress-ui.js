@@ -5,9 +5,9 @@ import {
   estimateOutputBytes,
   inspectVideoFile,
   isWebCodecsSupported,
-} from './video-compressor.js?v=1.4.1';
+} from './video-compressor.js?v=1.4.2';
 
-const APP_VERSION = 'v1.4.1';
+const APP_VERSION = 'v1.4.2';
 const AUTO_PREVIEW_MAX_BYTES = 40 * 1024 * 1024;
 
 let mp4boxPromise = null;
@@ -28,7 +28,7 @@ function loadMP4Box() {
 
   mp4boxPromise = new Promise((resolve, reject) => {
     const script = document.createElement('script');
-    script.src = './vendor/mp4box.all.min.js?v=1.4.1';
+    script.src = './vendor/mp4box.all.min.js?v=1.4.2';
     script.async = true;
     script.onload = () => {
       const resolved = resolveGlobalMP4Box();
@@ -50,7 +50,7 @@ function loadMP4Box() {
 
 function loadMp4Muxer() {
   if (!mp4MuxerPromise) {
-    mp4MuxerPromise = import('./vendor/mp4-muxer.mjs?v=1.4.1');
+    mp4MuxerPromise = import('./vendor/mp4-muxer.mjs?v=1.4.2');
   }
   return mp4MuxerPromise;
 }

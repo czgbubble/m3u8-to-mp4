@@ -20,6 +20,7 @@ import {
   computeTargetDimensions,
   estimateOutputBytes,
   extractRotationFromMatrix,
+  extractVideoDescription,
   selectH264CodecCandidates,
 } from '../video-compressor.js';
 
@@ -418,4 +419,36 @@ test('vendored mp4box.all.min.js loads in browser global mode with MP4Box.create
   assert.equal(typeof sandbox.MP4Box?.createFile, 'function');
   assert.equal(typeof sandbox.DataStream, 'function');
   assert.equal(sandbox.DataStream.BIG_ENDIAN, false);
+});
+
+test('extractVideoDescription reads exact raw hvcC bytes directly from File with zero byteOffset', async () => {
+  const payload = new Uint8Array([0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x78]);
+  const fullFileBytes = new Uint8Array(32 + 8 + payload.byteLength);
+  // Put box header at offset 32, payload at 40
+  fullFileBytes.set(payload, 40);
+  const mockFile = new Blob([fullFileBytes]);
+  const mockTrak = {
+    mdia: {
+      minf: {
+        stbl: {
+          stsd: {
+            entries: [
+              {
+                hvcC: {
+                  start: 32,
+                  hdr_size: 8,
+                  size: 8 + payload.byteLength,
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+
+  const desc = await extractVideoDescription(mockFile, mockTrak, null);
+  assert.equal(desc.byteOffset, 0);
+  assert.equal(desc.byteLength, payload.byteLength);
+  assert.deepEqual(desc, payload);
 });

@@ -129,21 +129,37 @@ export function extractAudioSpecificConfig(entry) {
 }
 
 /**
- * Extract codec configuration record (avcC / hvcC / vpcC / av1C) from MP4Box trak.
+ * Extract raw codec configuration record (avcC / hvcC / vpcC / av1C) from MP4Box trak.
+ * Reads directly from the source File using box byte offsets so HEVC (hvcC), VP9 (vpcC),
+ * and AV1 (av1C) work bit-accurately (mp4box@0.5.2 lacks an hvcC box serializer!) and
+ * guarantees a zero-offset Uint8Array for WebKit VideoDecoder compatibility.
  */
-export function extractVideoDescription(trak, MP4Box) {
+export async function extractVideoDescription(file, trak, MP4Box) {
   const entries = trak?.mdia?.minf?.stbl?.stsd?.entries;
   if (!entries || entries.length === 0) return null;
   const entry = entries[0];
   const cfgBox = entry.avcC || entry.hvcC || entry.vpcC || entry.av1C;
   if (!cfgBox) return null;
+
+  const hdrSize = typeof cfgBox.hdr_size === 'number' ? cfgBox.hdr_size : 8;
+  if (
+    file &&
+    typeof file.slice === 'function' &&
+    typeof cfgBox.start === 'number' &&
+    typeof cfgBox.size === 'number' &&
+    cfgBox.size > hdrSize
+  ) {
+    const ab = await file.slice(cfgBox.start + hdrSize, cfgBox.start + cfgBox.size).arrayBuffer();
+    return new Uint8Array(ab);
+  }
+
   const DataStreamCtor = MP4Box?.DataStream || globalThis.DataStream;
   if (!DataStreamCtor) {
     throw new Error('MP4Box DataStream 未加载，请刷新页面后重试。');
   }
   const stream = new DataStreamCtor(undefined, 0, DataStreamCtor.BIG_ENDIAN);
   cfgBox.write(stream);
-  return new Uint8Array(stream.buffer, 8);
+  return new Uint8Array(stream.buffer.slice(8, stream.position));
 }
 
 /**
@@ -205,7 +221,7 @@ async function readUntilReady(file, mp4file, signal) {
 /**
  * Build a normalized metadata summary from MP4Box onReady info.
  */
-function buildMetadataFromInfo(file, mp4file, info, MP4Box) {
+async function buildMetadataFromInfo(file, mp4file, info, MP4Box) {
   const videoTrackRaw = info.videoTracks?.[0];
   if (!videoTrackRaw) {
     throw new Error('未在文件中找到可用的视频轨道。');
@@ -233,7 +249,7 @@ function buildMetadataFromInfo(file, mp4file, info, MP4Box) {
     (durationSec > 0 ? Math.round((file.size * 8) / durationSec) : 2_000_000);
 
   const videoTrak = mp4file.getTrackById(videoTrackRaw.id);
-  const videoDescription = extractVideoDescription(videoTrak, MP4Box);
+  const videoDescription = await extractVideoDescription(file, videoTrak, MP4Box);
 
   const audioTrackRaw = info.audioTracks?.[0] || null;
   let audioTrack = null;
@@ -289,7 +305,7 @@ function buildMetadataFromInfo(file, mp4file, info, MP4Box) {
 export async function inspectVideoFile(file, MP4Box, signal = null) {
   const mp4file = MP4Box.createFile();
   const info = await readUntilReady(file, mp4file, signal);
-  return buildMetadataFromInfo(file, mp4file, info, MP4Box);
+  return await buildMetadataFromInfo(file, mp4file, info, MP4Box);
 }
 
 /**
@@ -356,7 +372,7 @@ export async function compressVideoFile({
   if (onLog) onLog(`读取视频元信息：${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)`);
 
   const info = await readUntilReady(file, mp4file, signal);
-  const meta = buildMetadataFromInfo(file, mp4file, info, MP4Box);
+  const meta = await buildMetadataFromInfo(file, mp4file, info, MP4Box);
   const { videoTrack, audioTrack } = meta;
 
   const { width: targetWidth, height: targetHeight, scaled: needsResize } =
@@ -364,7 +380,7 @@ export async function compressVideoFile({
 
   if (onLog) {
     onLog(
-      `源视频：${videoTrack.displayWidth}×${videoTrack.displayHeight} (${videoTrack.codec}，${videoTrack.frameRate.toFixed(1)}fps，旋转 ${videoTrack.rotation}°)`
+      `源视频：${videoTrack.displayWidth}×${videoTrack.displayHeight} (${videoTrack.codec}，${videoTrack.frameRate.toFixed(1)}fps，旋转 ${videoTrack.rotation}°，配置头 ${videoTrack.description ? videoTrack.description.byteLength : 0}B)`
     );
     onLog(
       `目标参数：${targetWidth}×${targetHeight}${needsResize ? '（已缩放）' : '（保持原分辨率）'}，目标视频码率 ${(targetVideoBitrate / 1_000_000).toFixed(2)} Mbps`
@@ -376,7 +392,9 @@ export async function compressVideoFile({
     codec: videoTrack.codec,
     codedWidth: videoTrack.codedWidth,
     codedHeight: videoTrack.codedHeight,
-    ...(videoTrack.description ? { description: videoTrack.description } : {}),
+    ...(videoTrack.description && videoTrack.description.byteLength > 0
+      ? { description: videoTrack.description }
+      : {}),
   };
 
   let decSupport;
@@ -466,7 +484,8 @@ export async function compressVideoFile({
       }
     },
     error: (err) => {
-      if (!fatalError) fatalError = new Error(`视频编码出错：${err?.message || err}`);
+      const detail = [err?.name, err?.message].filter(Boolean).join(': ') || String(err);
+      if (!fatalError) fatalError = new Error(`视频编码出错（${encoderConfig.codec}）：${detail}`);
     },
   });
   encoder.configure(encoderConfig);
@@ -501,7 +520,8 @@ export async function compressVideoFile({
       }
     },
     error: (err) => {
-      if (!fatalError) fatalError = new Error(`视频解码出错：${err?.message || err}`);
+      const detail = [err?.name, err?.message].filter(Boolean).join(': ') || String(err);
+      if (!fatalError) fatalError = new Error(`视频解码出错（${videoTrack.codec}）：${detail}`);
     },
   });
   decoder.configure(decoderConfig);
@@ -509,6 +529,7 @@ export async function compressVideoFile({
   const sampleBatches = [];
   let extractedVideo = 0;
   let extractedAudio = 0;
+  let seenFirstVideoKey = false;
 
   mp4file.onSamples = (id, user, samples) => {
     sampleBatches.push({ id, user, samples });
@@ -584,7 +605,11 @@ export async function compressVideoFile({
             };
           }
 
-          muxer.addAudioChunkRaw(sample.data, 'key', tsUs, durUs, chunkMeta);
+          const audioBytes =
+            sample.data.byteOffset === 0 && sample.data.byteLength === sample.data.buffer.byteLength
+              ? sample.data
+              : sample.data.slice();
+          muxer.addAudioChunkRaw(audioBytes, 'key', tsUs, durUs, chunkMeta);
           audioPassedCount++;
         }
         extractedAudio += samples.length;
@@ -596,24 +621,37 @@ export async function compressVideoFile({
           }
           if (fatalError) throw fatalError;
 
+          const sample = samples[i];
+          extractedVideo++;
+
+          // WebCodecs VideoDecoder requires the first fed chunk after configure() to be a keyframe
+          if (!seenFirstVideoKey) {
+            if (!sample.is_sync) {
+              continue;
+            }
+            seenFirstVideoKey = true;
+          }
+
           await waitForQueues();
           if (signal?.aborted) {
             throw new DOMException('用户取消了操作', 'AbortError');
           }
           if (fatalError) throw fatalError;
 
-          const sample = samples[i];
           const tsUs = Math.round((sample.cts / sample.timescale) * 1_000_000);
           const durUs = Math.round((sample.duration / sample.timescale) * 1_000_000);
+          const sampleBytes =
+            sample.data.byteOffset === 0 && sample.data.byteLength === sample.data.buffer.byteLength
+              ? sample.data
+              : sample.data.slice();
 
           const chunk = new EncodedVideoChunk({
             type: sample.is_sync ? 'key' : 'delta',
             timestamp: tsUs,
             duration: durUs,
-            data: sample.data,
+            data: sampleBytes,
           });
           decoder.decode(chunk);
-          extractedVideo++;
 
           if (i % 10 === 9) {
             reportProgress();
