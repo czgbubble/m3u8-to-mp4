@@ -523,56 +523,83 @@ export async function compressVideoFile({
   });
   encoder.configure(encoderConfig);
 
-  const decoder = new VideoDecoder({
-    output: (frame) => {
-      try {
-        if (fatalError || signal?.aborted) {
-          return;
-        }
-        const keyFrame = decodedCount % keyFrameInterval === 0;
-        decodedCount++;
+  const MAX_DECODER_RECOVERIES = 20;
+  let recoveryCount = 0;
+  let needsDecoderRecovery = false;
+  let awaitingRecoveryKey = false;
+  let forceNextKeyFrame = false;
+  let fedToCurrentDecoder = 0;
 
-        const frameW = frame.displayWidth || frame.codedWidth;
-        const frameH = frame.displayHeight || frame.codedHeight;
-        const mustDraw = needsResize || frameW !== targetWidth || frameH !== targetHeight;
-
-        if (mustDraw) {
-          ensureResizeCanvas();
-          resizeCtx.drawImage(frame, 0, 0, targetWidth, targetHeight);
-          const resized = new VideoFrame(resizeCanvas, {
-            timestamp: Math.max(0, frame.timestamp),
-            duration: frame.duration ?? undefined,
-          });
-          try {
-            encoder.encode(resized, { keyFrame });
-          } finally {
-            resized.close();
-          }
-        } else {
-          encoder.encode(frame, { keyFrame });
-        }
-      } catch (err) {
-        if (!fatalError) fatalError = err;
-      } finally {
-        frame.close();
-      }
-    },
-    error: (err) => {
-      const detail = [err?.name, err?.message].filter(Boolean).join(': ') || String(err);
-      if (!fatalError) {
-        fatalError = new Error(
-          `视频解码出错（${videoTrack.codec}，已送入 ${extractedVideo} / 已解码 ${decodedCount}）：${detail}`
-        );
-      }
-    },
-  });
-  decoder.configure(activeDecoderConfig);
-
-  const sampleBatches = [];
   let extractedVideo = 0;
   let extractedAudio = 0;
   let seenFirstVideoKey = false;
   let loggedFirstSample = false;
+
+  const createDecoderInstance = () => {
+    fedToCurrentDecoder = 0;
+    const dec = new VideoDecoder({
+      output: (frame) => {
+        try {
+          if (fatalError || signal?.aborted) {
+            return;
+          }
+          const keyFrame = forceNextKeyFrame || decodedCount % keyFrameInterval === 0;
+          forceNextKeyFrame = false;
+          decodedCount++;
+
+          const frameW = frame.displayWidth || frame.codedWidth;
+          const frameH = frame.displayHeight || frame.codedHeight;
+          const mustDraw = needsResize || frameW !== targetWidth || frameH !== targetHeight;
+
+          if (mustDraw) {
+            ensureResizeCanvas();
+            resizeCtx.drawImage(frame, 0, 0, targetWidth, targetHeight);
+            const resized = new VideoFrame(resizeCanvas, {
+              timestamp: Math.max(0, frame.timestamp),
+              duration: frame.duration ?? undefined,
+            });
+            try {
+              encoder.encode(resized, { keyFrame });
+            } finally {
+              resized.close();
+            }
+          } else {
+            encoder.encode(frame, { keyFrame });
+          }
+        } catch (err) {
+          if (!fatalError) fatalError = err;
+        } finally {
+          frame.close();
+        }
+      },
+      error: (err) => {
+        const detail = [err?.name, err?.message].filter(Boolean).join(': ') || String(err);
+        // If we already decoded frames, recover automatically by recreating decoder at next keyframe
+        // (common at HLS segment boundaries, discontinuities, or truncated tail frames).
+        if (decodedCount > 0 && recoveryCount < MAX_DECODER_RECOVERIES && !signal?.aborted) {
+          recoveryCount++;
+          needsDecoderRecovery = true;
+          awaitingRecoveryKey = true;
+          forceNextKeyFrame = true;
+          if (onLog) {
+            onLog(
+              `警告：第 ${extractedVideo} 帧附近解码异常（${detail}），自动跳过坏帧并在下一关键帧恢复（第 ${recoveryCount} 次）...`
+            );
+          }
+        } else if (!fatalError) {
+          fatalError = new Error(
+            `视频解码出错（${videoTrack.codec}，已送入 ${extractedVideo} / 已解码 ${decodedCount}）：${detail}`
+          );
+        }
+      },
+    });
+    dec.configure(activeDecoderConfig);
+    return dec;
+  };
+
+  let decoder = createDecoderInstance();
+
+  const sampleBatches = [];
 
   mp4file.onSamples = (id, user, samples) => {
     sampleBatches.push({ id, user, samples });
@@ -590,7 +617,9 @@ export async function compressVideoFile({
     while (
       !fatalError &&
       !signal?.aborted &&
-      (decoder.decodeQueueSize > MAX_QUEUE_DEPTH || encoder.encodeQueueSize > MAX_QUEUE_DEPTH)
+      !needsDecoderRecovery &&
+      ((decoder.state === 'configured' && decoder.decodeQueueSize > MAX_QUEUE_DEPTH) ||
+        encoder.encodeQueueSize > MAX_QUEUE_DEPTH)
     ) {
       await new Promise((r) => setTimeout(r, 8));
     }
@@ -667,11 +696,23 @@ export async function compressVideoFile({
           const sample = samples[i];
           extractedVideo++;
 
-          if (!seenFirstVideoKey) {
+          if (needsDecoderRecovery || decoder.state === 'closed') {
+            try {
+              if (decoder.state !== 'closed') decoder.close();
+            } catch {
+              // ignore
+            }
+            decoder = createDecoderInstance();
+            needsDecoderRecovery = false;
+            awaitingRecoveryKey = true;
+          }
+
+          if (!seenFirstVideoKey || awaitingRecoveryKey) {
             if (!sample.is_sync) {
               continue;
             }
             seenFirstVideoKey = true;
+            awaitingRecoveryKey = false;
           }
 
           await waitForQueues();
@@ -679,6 +720,11 @@ export async function compressVideoFile({
             throw new DOMException('用户取消了操作', 'AbortError');
           }
           if (fatalError) throw fatalError;
+          if (needsDecoderRecovery || decoder.state === 'closed') {
+            i--; // re-evaluate this sample after recreating decoder
+            extractedVideo--;
+            continue;
+          }
 
           const tsUs = Math.max(0, Math.round((sample.cts / sample.timescale) * 1_000_000));
           const durUs = Math.max(1, Math.round((sample.duration / sample.timescale) * 1_000_000));
@@ -700,7 +746,22 @@ export async function compressVideoFile({
             duration: durUs,
             data: sampleBytes,
           });
-          decoder.decode(chunk);
+          try {
+            decoder.decode(chunk);
+            fedToCurrentDecoder++;
+          } catch (err) {
+            if (decodedCount > 0 && recoveryCount < MAX_DECODER_RECOVERIES) {
+              recoveryCount++;
+              needsDecoderRecovery = true;
+              awaitingRecoveryKey = true;
+              forceNextKeyFrame = true;
+              if (onLog) {
+                onLog(`警告：第 ${extractedVideo} 帧送入解码器异常，自动跳至下一关键帧恢复...`);
+              }
+            } else {
+              throw err;
+            }
+          }
 
           if (i % 10 === 9) {
             reportProgress();
@@ -746,8 +807,22 @@ export async function compressVideoFile({
     }
 
     if (onLog) onLog('等待硬件编解码器输出剩余帧并写入标准 MP4 索引...');
-    await decoder.flush();
-    decoder.close();
+    if (fedToCurrentDecoder > 0 && decoder.state === 'configured') {
+      try {
+        await decoder.flush();
+      } catch (err) {
+        // Ignore a corrupted trailing frame at EOF if we already decoded the video
+        if (decodedCount === 0) throw err;
+        if (onLog) {
+          onLog(`提示：视频末尾个别帧解码异常已自动跳过（已成功解码 ${decodedCount} 帧）。`);
+        }
+      }
+    }
+    try {
+      if (decoder.state !== 'closed') decoder.close();
+    } catch {
+      // ignore
+    }
 
     if (fatalError) throw fatalError;
     await encoder.flush();
@@ -764,7 +839,7 @@ export async function compressVideoFile({
 
     if (onLog) {
       onLog(
-        `压缩完成！输出 ${encodedCount} 帧视频${canKeepAudio ? ` + ${audioPassedCount} 帧原音轨` : ''}，耗时 ${elapsedSec.toFixed(1)} 秒。`
+        `压缩完成！输出 ${encodedCount} 帧视频${canKeepAudio ? ` + ${audioPassedCount} 帧原音轨` : ''}${recoveryCount > 0 ? `（自动容错跳过 ${recoveryCount} 处坏帧）` : ''}，耗时 ${elapsedSec.toFixed(1)} 秒。`
       );
     }
 
