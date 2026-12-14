@@ -3,24 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>M3U8 转 MP4 — 纯前端无损 HLS 视频下载与封装工具</title>
+    <title>M3U8 转 MP4 &amp; 本地视频压缩 — 纯前端浏览器工具箱</title>
     <meta
       name="description"
-      content="纯浏览器端运行的静态网页工具，输入支持跨域（CORS）的 .m3u8 播放列表地址，通过 mux.js 在本地边下边封装并导出 MP4 文件，全程不经过任何服务器。"
+      content="纯浏览器端运行的静态视频工具：支持 M3U8(HLS) 流无损封装为标准 MP4，以及基于 WebCodecs 硬件加速的本地视频降码率压缩，全程本地处理，兼容 iPhone 相册保存。"
     />
-    <link rel="stylesheet" href="./styles.css?v=1.3.0" />
+    <link rel="stylesheet" href="./styles.css?v=1.4.0" />
   </head>
   <body>
     <div class="page-shell">
       <header class="site-header">
         <div>
-          <h1 class="brand-title">M3U8 转 MP4</h1>
+          <h1 class="brand-title">视频本地工具箱</h1>
           <p class="brand-subtitle">
-            纯浏览器端流式封装标准 MP4 · 支持 iOS 相册保存 · 本地处理
+            M3U8 无损转标准 MP4 · WebCodecs 硬件压缩 · 全程仅在本地处理
           </p>
         </div>
         <div class="header-actions">
-          <span class="version-tag" id="app-version" title="当前页面版本">v1.3.0</span>
+          <span class="version-tag" id="app-version" title="当前页面版本">v1.4.0</span>
           <a
             class="repo-link"
             href="https://github.com/czgbubble/m3u8-to-mp4"
@@ -44,7 +44,32 @@
         </div>
       </header>
 
-      <main class="workspace">
+      <!-- Top Dual-Mode Switcher -->
+      <nav class="mode-tabs" role="tablist" aria-label="功能切换">
+        <button
+          type="button"
+          id="tab-m3u8"
+          class="mode-tab is-active"
+          role="tab"
+          aria-selected="true"
+          aria-controls="panel-m3u8"
+        >
+          M3U8 下载
+        </button>
+        <button
+          type="button"
+          id="tab-compress"
+          class="mode-tab"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-compress"
+        >
+          视频压缩
+        </button>
+      </nav>
+
+      <!-- ================= Panel 1: M3U8 to MP4 ================= -->
+      <main id="panel-m3u8" class="workspace" role="tabpanel" aria-labelledby="tab-m3u8">
         <!-- Step 1: Input -->
         <section class="workspace-section" aria-label="输入 M3U8 地址">
           <form id="parse-form" novalidate>
@@ -295,29 +320,279 @@
         </section>
       </main>
 
+      <!-- ================= Panel 2: Local Video Compressor ================= -->
+      <section
+        id="panel-compress"
+        class="workspace hidden"
+        role="tabpanel"
+        aria-labelledby="tab-compress"
+      >
+        <!-- Step 1: Select Video -->
+        <div class="workspace-section">
+          <div id="compress-compat-notice" class="notice-box hidden" role="alert"></div>
+
+          <label id="compress-dropzone" class="dropzone" for="compress-file-input">
+            <input
+              id="compress-file-input"
+              type="file"
+              accept="video/mp4,video/quicktime,.mp4,.mov,.m4v"
+              class="visually-hidden"
+            />
+            <span class="dropzone-title">点击选择视频，或拖拽视频文件到此处</span>
+            <span class="dropzone-sub">
+              支持 .mp4 / .mov（含 iPhone 相册直拍视频）· 调用硬件加速降码率 · 不上传服务器
+            </span>
+          </label>
+
+          <div id="compress-notice" class="notice-box hidden" role="alert"></div>
+        </div>
+
+        <!-- Step 2: Compression Settings -->
+        <div id="compress-config-section" class="workspace-section hidden">
+          <div class="section-header">
+            <h2 class="section-title">视频信息与压缩参数</h2>
+            <span id="compress-file-badge" class="section-meta truncate-meta"></span>
+          </div>
+
+          <div class="summary-grid">
+            <div class="summary-cell">
+              <span class="summary-label">原始大小</span>
+              <span id="compress-stat-size" class="summary-value">-</span>
+            </div>
+            <div class="summary-cell">
+              <span class="summary-label">分辨率</span>
+              <span id="compress-stat-res" class="summary-value">-</span>
+            </div>
+            <div class="summary-cell">
+              <span class="summary-label">时长 / 帧率</span>
+              <span id="compress-stat-duration" class="summary-value">-</span>
+            </div>
+            <div class="summary-cell">
+              <span class="summary-label">原始视频码率</span>
+              <span id="compress-stat-bitrate" class="summary-value">-</span>
+            </div>
+          </div>
+
+          <div class="compress-controls-box">
+            <div class="control-mode-row">
+              <span class="option-label">码率控制方式</span>
+              <div class="segmented-control" role="group" aria-label="码率控制方式">
+                <button
+                  type="button"
+                  id="compress-mode-size"
+                  class="seg-btn is-active"
+                >
+                  按目标大小
+                </button>
+                <button
+                  type="button"
+                  id="compress-mode-bitrate"
+                  class="seg-btn"
+                >
+                  按目标码率
+                </button>
+              </div>
+            </div>
+
+            <!-- Mode A: Target File Size -->
+            <div id="compress-size-group" class="mode-panel">
+              <div class="target-size-row">
+                <div class="target-mb-wrap">
+                  <input
+                    id="compress-target-mb"
+                    type="number"
+                    class="compact-input target-mb-input"
+                    min="0.5"
+                    step="0.5"
+                    value="10"
+                    inputmode="decimal"
+                    aria-label="目标文件大小（MB）"
+                  />
+                  <span class="unit-suffix">MB</span>
+                </div>
+                <div class="preset-chips">
+                  <button type="button" class="chip-btn" data-size-preset="50%">50%</button>
+                  <button type="button" class="chip-btn" data-size-preset="30%">30%</button>
+                  <button type="button" class="chip-btn" data-size-preset="20%">20%</button>
+                  <button type="button" class="chip-btn" data-size-preset="25">25 MB</button>
+                  <button type="button" class="chip-btn" data-size-preset="10">10 MB</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Mode B: Target Bitrate -->
+            <div id="compress-bitrate-group" class="mode-panel hidden">
+              <div class="bitrate-slider-row">
+                <input
+                  id="compress-bitrate-slider"
+                  type="range"
+                  class="range-slider"
+                  min="0.2"
+                  max="10"
+                  step="0.1"
+                  value="1.5"
+                  aria-label="目标视频码率（Mbps）"
+                />
+                <span id="compress-bitrate-label" class="bitrate-readout">1.50 Mbps</span>
+              </div>
+            </div>
+
+            <div class="options-row compress-extra-options">
+              <div class="option-field">
+                <label class="option-label" for="compress-resolution">分辨率限制</label>
+                <select id="compress-resolution" class="compact-select">
+                  <option value="0" selected>保持原分辨率</option>
+                  <option value="1080">限制最大 1080p</option>
+                  <option value="720">限制最大 720p（省体积）</option>
+                  <option value="480">限制最大 480p（极限小）</option>
+                </select>
+              </div>
+              <div class="option-field">
+                <label class="option-label" for="compress-audio-mode">音轨处理</label>
+                <select id="compress-audio-mode" class="compact-select">
+                  <option value="copy" selected>保留原音轨（无损直通）</option>
+                  <option value="mute">移除音轨（静音更省空间）</option>
+                </select>
+              </div>
+            </div>
+
+            <p id="compress-estimate-hint" class="estimate-line"></p>
+          </div>
+
+          <div class="action-bar">
+            <div class="action-group">
+              <button type="button" id="compress-start-btn" class="btn btn-primary">
+                开始压缩视频
+              </button>
+              <button
+                type="button"
+                id="compress-cancel-btn"
+                class="btn btn-danger hidden"
+              >
+                取消任务
+              </button>
+            </div>
+            <button
+              type="button"
+              id="compress-change-file-btn"
+              class="btn btn-secondary btn-compact"
+            >
+              更换视频
+            </button>
+          </div>
+        </div>
+
+        <!-- Step 3: Compression Progress -->
+        <div id="compress-progress-section" class="workspace-section hidden">
+          <div class="stage-indicator">
+            <span id="compress-stage-text" class="stage-text">准备中...</span>
+            <span id="compress-stage-percent" class="stage-percent">0%</span>
+          </div>
+          <div
+            class="progress-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+            id="compress-progress-bar"
+          >
+            <div id="compress-progress-fill" class="progress-fill"></div>
+          </div>
+
+          <div class="metrics-row">
+            <span class="metric-item">帧数 <strong id="compress-metric-frames">0 / 0</strong></span>
+            <span class="metric-item">速度 <strong id="compress-metric-speed">-</strong></span>
+            <span class="metric-item">预估输出 <strong id="compress-metric-est">-</strong></span>
+            <span class="metric-item">预计剩余 <strong id="compress-metric-eta">-</strong></span>
+          </div>
+
+          <details id="compress-log-details" class="log-details">
+            <summary class="log-summary">查看运行日志</summary>
+            <pre id="compress-log-console" class="log-console"></pre>
+          </details>
+        </div>
+
+        <!-- Step 4: Compression Result -->
+        <div id="compress-result-section" class="workspace-section hidden">
+          <div class="result-banner">
+            <div>
+              <p id="compress-result-title" class="result-title">视频压缩完成</p>
+              <p id="compress-result-meta" class="result-meta"></p>
+            </div>
+            <div class="action-group">
+              <button
+                type="button"
+                id="compress-share-btn"
+                class="btn btn-primary btn-compact hidden"
+              >
+                存到相册 / 分享
+              </button>
+              <a
+                id="compress-save-link"
+                class="btn btn-primary btn-compact"
+                download="compressed.mp4"
+                href="#"
+              >
+                下载 MP4 文件
+              </a>
+              <button
+                type="button"
+                id="compress-reset-btn"
+                class="btn btn-secondary btn-compact"
+              >
+                压缩新视频
+              </button>
+            </div>
+          </div>
+
+          <div id="compress-ios-hint" class="notice-box is-info hidden"></div>
+
+          <div id="compress-preview-toggle-wrap" class="preview-toggle-wrap hidden">
+            <button
+              type="button"
+              id="compress-load-preview-btn"
+              class="btn btn-secondary btn-compact"
+            >
+              加载视频预览（建议先保存文件）
+            </button>
+          </div>
+
+          <div id="compress-preview-frame" class="preview-frame hidden">
+            <video
+              id="compress-preview-video"
+              class="preview-video"
+              controls
+              playsinline
+              webkit-playsinline
+              preload="metadata"
+            ></video>
+          </div>
+        </div>
+      </section>
+
       <footer class="notes-footer" aria-label="使用说明">
         <div class="note-item">
-          <h3>跨域要求（CORS）</h3>
+          <h3>纯本地处理</h3>
           <p>
-            纯静态页面直接从浏览器发起请求，目标 <code>.m3u8</code> 与分片服务器需返回允许跨域的响应头。
+            M3U8 封装与视频降码率压缩均在你的设备浏览器中完成，音视频不上传任何服务器，保护隐私且省流量。
           </p>
         </div>
         <div class="note-item">
-          <h3>支持格式</h3>
+          <h3>硬件加速压缩</h3>
           <p>
-            支持未加密、无 DRM 的标准 HLS 流：H.264 + AAC 的 <code>.ts</code> 流（经 <code>mux.js</code> 边下边封装）及 <code>fMP4/.m4s</code> 流。
+            视频压缩基于 WebCodecs 调用芯片硬件编码器，支持 <code>.mp4</code> / <code>.mov</code>（iOS 16.4+ Safari 及新版 Chrome/Edge）。
           </p>
         </div>
         <div class="note-item">
-          <h3>手机内存提示</h3>
+          <h3>iPhone 相册保存</h3>
           <p>
-            iOS 浏览器单标签页内存有限（建议单次约 150~250MB 以内）。长视频可利用「下载分片范围」分段保存，防止系统强制刷新页面。
+            两项功能均输出标准非分片 MP4（faststart），在 Safari 点「存到相册 / 分享 → 存储视频」即可直接存入相册。
           </p>
         </div>
       </footer>
     </div>
 
-    <script src="./vendor/mux-mp4.min.js?v=1.3.0"></script>
-    <script type="module" src="./app.js?v=1.3.0"></script>
+    <script src="./vendor/mux-mp4.min.js?v=1.4.0"></script>
+    <script type="module" src="./app.js?v=1.4.0"></script>
   </body>
 </html>

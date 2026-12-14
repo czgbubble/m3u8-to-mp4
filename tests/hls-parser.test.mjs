@@ -15,6 +15,13 @@ import {
   transmuxToMp4Parts,
 } from '../transmuxer.js';
 import { createStandardMp4Builder } from '../mp4-standardizer.js';
+import {
+  computeBitrateFromTargetMB,
+  computeTargetDimensions,
+  estimateOutputBytes,
+  extractRotationFromMatrix,
+  selectH264CodecCandidates,
+} from '../video-compressor.js';
 
 test('parseAttributes parses quoted commas and unquoted values', () => {
   const attrs = parseAttributes(
@@ -338,4 +345,51 @@ test('createStandardMp4Builder converts fMP4 init + moof/mdat into standard fast
   const mdatStart = boxTypes[2].start + 8;
   assert.deepEqual(full.subarray(mdatStart, mdatStart + 6), sample1);
   assert.deepEqual(full.subarray(mdatStart + 6, mdatStart + 12), sample2);
+});
+
+test('video-compressor helpers compute rotation, even scaled dimensions, bitrate, and codec levels', () => {
+  // iPhone 90-degree clockwise portrait matrix
+  assert.equal(extractRotationFromMatrix([0, 65536, 0, -65536, 0, 0, 0, 0, 1073741824]), 90);
+  assert.equal(extractRotationFromMatrix([65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824]), 0);
+  assert.equal(extractRotationFromMatrix([0, -65536, 0, 65536, 0, 0, 0, 0, 1073741824]), 270);
+
+  // Scaling 1920x1080 down to maxShortSide 720 -> 1280x720
+  assert.deepEqual(computeTargetDimensions(1920, 1080, 720), {
+    width: 1280,
+    height: 720,
+    scaled: true,
+  });
+  // Keep original when already <= 720
+  assert.deepEqual(computeTargetDimensions(854, 480, 720), {
+    width: 854,
+    height: 480,
+    scaled: false,
+  });
+
+  // Target MB -> bitrate calculation & roundtrip estimate
+  const bps = computeBitrateFromTargetMB({
+    targetMB: 20,
+    durationSec: 60,
+    audioBitrateBps: 128_000,
+    keepAudio: true,
+  });
+  assert.ok(bps > 2_000_000 && bps < 2_800_000);
+  const est = estimateOutputBytes({
+    videoBitrateBps: bps,
+    audioBitrateBps: 128_000,
+    durationSec: 60,
+    keepAudio: true,
+  });
+  assert.ok(Math.abs(est - 20 * 1024 * 1024) < 1.5 * 1024 * 1024);
+
+  // Codec level selection
+  assert.equal(selectH264CodecCandidates(1280, 720)[0], 'avc1.64001f');
+  assert.equal(selectH264CodecCandidates(1920, 1080)[0], 'avc1.640028');
+  assert.equal(selectH264CodecCandidates(3840, 2160)[0], 'avc1.640033');
+});
+
+test('vendored mp4-muxer.mjs imports cleanly and exposes Muxer and ArrayBufferTarget', async () => {
+  const Mp4Muxer = await import('../vendor/mp4-muxer.mjs');
+  assert.equal(typeof Mp4Muxer.Muxer, 'function');
+  assert.equal(typeof Mp4Muxer.ArrayBufferTarget, 'function');
 });

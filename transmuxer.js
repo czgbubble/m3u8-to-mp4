@@ -5,7 +5,7 @@
  * QuickTime, Safari, and desktop/mobile players, while keeping peak RAM minimal.
  */
 
-import { createStandardMp4Builder } from './mp4-standardizer.js?v=1.3.0';
+import { createStandardMp4Builder } from './mp4-standardizer.js?v=1.4.0';
 
 const DEFAULT_BLOB_BATCH_BYTES = 4 * 1024 * 1024;
 

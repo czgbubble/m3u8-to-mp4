@@ -1,0 +1,703 @@
+/**
+ * Client-side hardware-accelerated MP4/MOV video compressor powered by
+ * WebCodecs (VideoDecoder + VideoEncoder), MP4Box.js (chunked streaming demuxer),
+ * and mp4-muxer (standard faststart MP4 output compatible with iOS Photos).
+ *
+ * Audio tracks (AAC / Opus) are passed through losslessly without re-encoding,
+ * ensuring reliable, fast compression on iOS 16.4+ Safari and desktop browsers.
+ */
+
+const READ_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB streaming slices
+const MAX_QUEUE_DEPTH = 8;
+
+/**
+ * Extract clockwise rotation angle (0 | 90 | 180 | 270) from an MP4 tkhd 3x3 matrix.
+ * @param {ArrayLike<number> | null | undefined} matrix
+ * @returns {0 | 90 | 180 | 270}
+ */
+export function extractRotationFromMatrix(matrix) {
+  if (!matrix || matrix.length < 4) return 0;
+  const a = matrix[0] / 65536;
+  const b = matrix[1] / 65536;
+  if (!Number.isFinite(a) || !Number.isFinite(b) || (a === 0 && b === 0)) return 0;
+  let deg = Math.round((Math.atan2(b, a) * 180) / Math.PI);
+  deg = ((deg % 360) + 360) % 360;
+  if (deg >= 45 && deg < 135) return 90;
+  if (deg >= 135 && deg < 225) return 180;
+  if (deg >= 225 && deg < 315) return 270;
+  return 0;
+}
+
+/**
+ * Compute even H.264-compatible target dimensions, optionally capping the short side.
+ * @param {number} codedWidth
+ * @param {number} codedHeight
+ * @param {number} maxShortSide - 0 means keep original
+ * @returns {{ width: number, height: number, scaled: boolean }}
+ */
+export function computeTargetDimensions(codedWidth, codedHeight, maxShortSide = 0) {
+  const safeW = Math.max(2, Math.floor(codedWidth / 2) * 2);
+  const safeH = Math.max(2, Math.floor(codedHeight / 2) * 2);
+
+  if (!maxShortSide || maxShortSide <= 0) {
+    return { width: safeW, height: safeH, scaled: false };
+  }
+
+  const shortSide = Math.min(safeW, safeH);
+  if (shortSide <= maxShortSide) {
+    return { width: safeW, height: safeH, scaled: false };
+  }
+
+  const scale = maxShortSide / shortSide;
+  const width = Math.max(2, Math.round((safeW * scale) / 2) * 2);
+  const height = Math.max(2, Math.round((safeH * scale) / 2) * 2);
+  return {
+    width,
+    height,
+    scaled: width !== safeW || height !== safeH,
+  };
+}
+
+/**
+ * Calculate target video bitrate (bps) needed to fit within targetMB.
+ */
+export function computeBitrateFromTargetMB({
+  targetMB,
+  durationSec,
+  audioBitrateBps = 128_000,
+  keepAudio = true,
+}) {
+  const safeDuration = Math.max(0.5, durationSec || 1);
+  const effectiveBits = Math.max(0.2, targetMB) * 1024 * 1024 * 8 * 0.97;
+  const totalBps = effectiveBits / safeDuration;
+  const audioReserve = keepAudio ? Math.max(0, audioBitrateBps || 0) : 0;
+  return Math.max(150_000, Math.round(totalBps - audioReserve));
+}
+
+/**
+ * Estimate compressed MP4 size in bytes from target video bitrate and audio bitrate.
+ */
+export function estimateOutputBytes({
+  videoBitrateBps,
+  audioBitrateBps = 128_000,
+  durationSec,
+  keepAudio = true,
+}) {
+  const safeDuration = Math.max(0.1, durationSec || 0);
+  const totalBps = Math.max(0, videoBitrateBps) + (keepAudio ? Math.max(0, audioBitrateBps) : 0);
+  return Math.round((totalBps / 8) * safeDuration * 1.03);
+}
+
+/**
+ * Choose appropriate H.264 codec profile/level candidates for a given resolution.
+ */
+export function selectH264CodecCandidates(width, height) {
+  const pixels = width * height;
+  if (pixels <= 921_600) {
+    // Up to 720p (Level 3.1)
+    return ['avc1.64001f', 'avc1.4d001f', 'avc1.42001f', 'avc1.640028'];
+  }
+  if (pixels <= 2_073_600) {
+    // Up to 1080p (Level 4.0 / 4.2)
+    return ['avc1.640028', 'avc1.4d4028', 'avc1.64002a', 'avc1.420028'];
+  }
+  // Above 1080p / 4K (Level 5.1 / 5.2)
+  return ['avc1.640033', 'avc1.640034', 'avc1.4d4033', 'avc1.64002a'];
+}
+
+/**
+ * Recursively locate DecoderSpecificInfo (tag 0x05) inside an MP4Box esds descriptor tree.
+ */
+export function extractAudioSpecificConfig(entry) {
+  if (!entry || !entry.esds || !entry.esds.esd) return null;
+
+  function findDsi(desc) {
+    if (!desc) return null;
+    if (desc.tag === 5 && desc.data && desc.data.byteLength > 0) {
+      return new Uint8Array(desc.data);
+    }
+    if (Array.isArray(desc.descs)) {
+      for (const child of desc.descs) {
+        const found = findDsi(child);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  return findDsi(entry.esds.esd);
+}
+
+/**
+ * Extract codec configuration record (avcC / hvcC / vpcC / av1C) from MP4Box trak.
+ */
+export function extractVideoDescription(trak, MP4Box) {
+  const entries = trak?.mdia?.minf?.stbl?.stsd?.entries;
+  if (!entries || entries.length === 0) return null;
+  const entry = entries[0];
+  const cfgBox = entry.avcC || entry.hvcC || entry.vpcC || entry.av1C;
+  if (!cfgBox) return null;
+  const stream = new MP4Box.DataStream(undefined, 0, MP4Box.DataStream.BIG_ENDIAN);
+  cfgBox.write(stream);
+  return new Uint8Array(stream.buffer, 8);
+}
+
+/**
+ * Check if current browser supports WebCodecs video transcoding.
+ */
+export function isWebCodecsSupported() {
+  return (
+    typeof globalThis.VideoDecoder === 'function' &&
+    typeof globalThis.VideoEncoder === 'function' &&
+    typeof globalThis.EncodedVideoChunk === 'function' &&
+    typeof globalThis.VideoFrame === 'function'
+  );
+}
+
+/**
+ * Read Phase 1 of an MP4/MOV file until MP4Box fires onReady (handles both faststart
+ * and moov-at-end iPhone .mov files without loading the whole file into RAM).
+ */
+async function readUntilReady(file, mp4file, signal) {
+  let readyInfo = null;
+  let parseError = null;
+
+  mp4file.onReady = (info) => {
+    readyInfo = info;
+  };
+  mp4file.onError = (err) => {
+    parseError = new Error(typeof err === 'string' ? err : err?.message || 'MP4 解析失败');
+  };
+
+  let pos = 0;
+  let guardSteps = 0;
+  const maxSteps = Math.ceil(file.size / (256 * 1024)) + 32;
+
+  while (!readyInfo && !parseError && pos < file.size && guardSteps < maxSteps) {
+    if (signal?.aborted) {
+      throw new DOMException('用户取消了操作', 'AbortError');
+    }
+    guardSteps++;
+    const end = Math.min(file.size, pos + READ_CHUNK_BYTES);
+    const ab = await file.slice(pos, end).arrayBuffer();
+    ab.fileStart = pos;
+    const next = mp4file.appendBuffer(ab);
+
+    if (typeof next === 'number' && next > pos && next < file.size) {
+      pos = next;
+    } else {
+      pos = end;
+    }
+  }
+
+  if (parseError) throw parseError;
+  if (!readyInfo) {
+    throw new Error('无法解析该视频文件的 MP4/MOV 结构（未找到有效 moov 信息）。请确认文件为标准 .mp4 或 .mov。');
+  }
+
+  return readyInfo;
+}
+
+/**
+ * Build a normalized metadata summary from MP4Box onReady info.
+ */
+function buildMetadataFromInfo(file, mp4file, info, MP4Box) {
+  const videoTrackRaw = info.videoTracks?.[0];
+  if (!videoTrackRaw) {
+    throw new Error('未在文件中找到可用的视频轨道。');
+  }
+
+  const durationSec =
+    info.duration && info.timescale
+      ? info.duration / info.timescale
+      : videoTrackRaw.duration && videoTrackRaw.timescale
+        ? videoTrackRaw.duration / videoTrackRaw.timescale
+        : 0;
+
+  const codedWidth = videoTrackRaw.video?.width || videoTrackRaw.track_width || 0;
+  const codedHeight = videoTrackRaw.video?.height || videoTrackRaw.track_height || 0;
+  const rotation = extractRotationFromMatrix(videoTrackRaw.matrix);
+  const isRotated90 = rotation === 90 || rotation === 270;
+  const displayWidth = isRotated90 ? codedHeight : codedWidth;
+  const displayHeight = isRotated90 ? codedWidth : codedHeight;
+
+  const sampleCount = videoTrackRaw.nb_samples || 0;
+  const frameRate =
+    durationSec > 0 && sampleCount > 0 ? sampleCount / durationSec : 30;
+  const videoBitrate =
+    videoTrackRaw.bitrate ||
+    (durationSec > 0 ? Math.round((file.size * 8) / durationSec) : 2_000_000);
+
+  const videoTrak = mp4file.getTrackById(videoTrackRaw.id);
+  const videoDescription = extractVideoDescription(videoTrak, MP4Box);
+
+  const audioTrackRaw = info.audioTracks?.[0] || null;
+  let audioTrack = null;
+
+  if (audioTrackRaw) {
+    const codecLower = (audioTrackRaw.codec || '').toLowerCase();
+    let muxerCodec = null;
+    if (codecLower.startsWith('mp4a')) {
+      muxerCodec = 'aac';
+    } else if (codecLower.startsWith('opus')) {
+      muxerCodec = 'opus';
+    }
+
+    const audioTrak = mp4file.getTrackById(audioTrackRaw.id);
+    const audioEntry = audioTrak?.mdia?.minf?.stbl?.stsd?.entries?.[0];
+    const audioDescription = muxerCodec === 'aac' ? extractAudioSpecificConfig(audioEntry) : null;
+
+    audioTrack = {
+      id: audioTrackRaw.id,
+      codec: audioTrackRaw.codec || '',
+      muxerCodec,
+      sampleRate: audioTrackRaw.audio?.sample_rate || 48000,
+      channelCount: audioTrackRaw.audio?.channel_count || 2,
+      bitrate: audioTrackRaw.bitrate || 128_000,
+      sampleCount: audioTrackRaw.nb_samples || 0,
+      description: audioDescription,
+    };
+  }
+
+  return {
+    fileSize: file.size,
+    durationSec,
+    videoTrack: {
+      id: videoTrackRaw.id,
+      codec: videoTrackRaw.codec || '',
+      codedWidth,
+      codedHeight,
+      displayWidth,
+      displayHeight,
+      rotation,
+      frameRate,
+      bitrate: videoBitrate,
+      sampleCount,
+      description: videoDescription,
+    },
+    audioTrack,
+  };
+}
+
+/**
+ * Inspect an MP4/MOV File without loading the full file into memory.
+ */
+export async function inspectVideoFile(file, MP4Box, signal = null) {
+  const mp4file = MP4Box.createFile();
+  const info = await readUntilReady(file, mp4file, signal);
+  return buildMetadataFromInfo(file, mp4file, info, MP4Box);
+}
+
+/**
+ * Negotiate a supported H.264 VideoEncoder configuration for the target dimensions & bitrate.
+ */
+async function negotiateEncoderConfig({ width, height, bitrate, framerate }) {
+  const candidates = selectH264CodecCandidates(width, height);
+  const hwModes = ['prefer-hardware', 'no-preference'];
+
+  for (const hardwareAcceleration of hwModes) {
+    for (const codec of candidates) {
+      const baseConfig = {
+        codec,
+        width,
+        height,
+        bitrate,
+        framerate: Math.min(60, Math.max(1, Math.round(framerate || 30))),
+        hardwareAcceleration,
+        avc: { format: 'avc' },
+      };
+
+      // Try with bitrateMode: 'variable' first, then without if browser rejects the field
+      for (const cfg of [{ ...baseConfig, bitrateMode: 'variable' }, baseConfig]) {
+        try {
+          const support = await VideoEncoder.isConfigSupported(cfg);
+          if (support && support.supported) {
+            return support.config || cfg;
+          }
+        } catch {
+          // Try next candidate
+        }
+      }
+    }
+  }
+
+  throw new Error(
+    `当前浏览器不支持将视频编码为 ${width}×${height} 的 H.264 格式，请尝试降低目标分辨率后重试。`
+  );
+}
+
+/**
+ * Compress a local MP4/MOV File by lowering video bitrate (and optionally resolution)
+ * using WebCodecs hardware acceleration, while keeping AAC/Opus audio lossless.
+ */
+export async function compressVideoFile({
+  file,
+  targetVideoBitrate,
+  maxShortSide = 0,
+  keepAudio = true,
+  MP4Box,
+  Mp4Muxer,
+  signal = null,
+  onProgress = null,
+  onLog = null,
+}) {
+  if (!isWebCodecsSupported()) {
+    throw new Error(
+      '当前浏览器不支持 WebCodecs 硬件视频编码。请使用 iOS 16.4+ Safari，或最新版 Chrome / Edge / Safari 浏览器。'
+    );
+  }
+
+  const startTime = performance.now();
+  const mp4file = MP4Box.createFile();
+  if (onLog) onLog(`读取视频元信息：${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)`);
+
+  const info = await readUntilReady(file, mp4file, signal);
+  const meta = buildMetadataFromInfo(file, mp4file, info, MP4Box);
+  const { videoTrack, audioTrack } = meta;
+
+  const { width: targetWidth, height: targetHeight, scaled: needsResize } =
+    computeTargetDimensions(videoTrack.codedWidth, videoTrack.codedHeight, maxShortSide);
+
+  if (onLog) {
+    onLog(
+      `源视频：${videoTrack.displayWidth}×${videoTrack.displayHeight} (${videoTrack.codec}，${videoTrack.frameRate.toFixed(1)}fps，旋转 ${videoTrack.rotation}°)`
+    );
+    onLog(
+      `目标参数：${targetWidth}×${targetHeight}${needsResize ? '（已缩放）' : '（保持原分辨率）'}，目标视频码率 ${(targetVideoBitrate / 1_000_000).toFixed(2)} Mbps`
+    );
+  }
+
+  // Verify decoder support
+  const decoderConfig = {
+    codec: videoTrack.codec,
+    codedWidth: videoTrack.codedWidth,
+    codedHeight: videoTrack.codedHeight,
+    ...(videoTrack.description ? { description: videoTrack.description } : {}),
+  };
+
+  let decSupport;
+  try {
+    decSupport = await VideoDecoder.isConfigSupported(decoderConfig);
+  } catch (err) {
+    throw new Error(`视频解码配置检测失败（${videoTrack.codec}）：${err?.message || err}`);
+  }
+  if (!decSupport || !decSupport.supported) {
+    throw new Error(
+      `当前浏览器不支持硬件解码该视频编码格式（${videoTrack.codec}）。提示：iPhone 拍摄的 HEVC/H.265 视频请在 Safari 浏览器中压缩。`
+    );
+  }
+
+  // Negotiate encoder config
+  const encoderConfig = await negotiateEncoderConfig({
+    width: targetWidth,
+    height: targetHeight,
+    bitrate: targetVideoBitrate,
+    framerate: videoTrack.frameRate,
+  });
+
+  if (onLog) {
+    onLog(
+      `编码器就绪：${encoderConfig.codec} (${encoderConfig.hardwareAcceleration || 'default'})`
+    );
+  }
+
+  const canKeepAudio = Boolean(keepAudio && audioTrack && audioTrack.muxerCodec);
+  if (keepAudio && audioTrack && !audioTrack.muxerCodec && onLog) {
+    onLog(`提示：源音频编码（${audioTrack.codec}）暂不支持无损直通，本次将仅输出视频轨。`);
+  }
+
+  const target = new Mp4Muxer.ArrayBufferTarget();
+  const muxer = new Mp4Muxer.Muxer({
+    target,
+    video: {
+      codec: 'avc',
+      width: targetWidth,
+      height: targetHeight,
+      rotation: videoTrack.rotation,
+    },
+    ...(canKeepAudio
+      ? {
+          audio: {
+            codec: audioTrack.muxerCodec,
+            numberOfChannels: audioTrack.channelCount,
+            sampleRate: audioTrack.sampleRate,
+          },
+        }
+      : {}),
+    fastStart: 'in-memory',
+    firstTimestampBehavior: 'cross-track-offset',
+  });
+
+  let fatalError = null;
+  let decodedCount = 0;
+  let encodedCount = 0;
+  let audioPassedCount = 0;
+  let audioMetaSent = false;
+
+  const totalVideoSamples = Math.max(1, videoTrack.sampleCount);
+  const keyFrameInterval = Math.max(15, Math.round((videoTrack.frameRate || 30) * 2));
+
+  // Optional reusable resize canvas
+  let resizeCanvas = null;
+  let resizeCtx = null;
+  if (needsResize) {
+    if (typeof OffscreenCanvas === 'function') {
+      resizeCanvas = new OffscreenCanvas(targetWidth, targetHeight);
+      resizeCtx = resizeCanvas.getContext('2d');
+    } else {
+      resizeCanvas = document.createElement('canvas');
+      resizeCanvas.width = targetWidth;
+      resizeCanvas.height = targetHeight;
+      resizeCtx = resizeCanvas.getContext('2d');
+    }
+  }
+
+  const encoder = new VideoEncoder({
+    output: (chunk, chunkMeta) => {
+      try {
+        muxer.addVideoChunk(chunk, chunkMeta);
+        encodedCount++;
+      } catch (err) {
+        if (!fatalError) fatalError = err;
+      }
+    },
+    error: (err) => {
+      if (!fatalError) fatalError = new Error(`视频编码出错：${err?.message || err}`);
+    },
+  });
+  encoder.configure(encoderConfig);
+
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      try {
+        if (fatalError || signal?.aborted) {
+          return;
+        }
+        const keyFrame = decodedCount % keyFrameInterval === 0;
+        decodedCount++;
+
+        if (needsResize && resizeCtx && resizeCanvas) {
+          resizeCtx.drawImage(frame, 0, 0, targetWidth, targetHeight);
+          const resized = new VideoFrame(resizeCanvas, {
+            timestamp: frame.timestamp,
+            duration: frame.duration ?? undefined,
+          });
+          try {
+            encoder.encode(resized, { keyFrame });
+          } finally {
+            resized.close();
+          }
+        } else {
+          encoder.encode(frame, { keyFrame });
+        }
+      } catch (err) {
+        if (!fatalError) fatalError = err;
+      } finally {
+        frame.close();
+      }
+    },
+    error: (err) => {
+      if (!fatalError) fatalError = new Error(`视频解码出错：${err?.message || err}`);
+    },
+  });
+  decoder.configure(decoderConfig);
+
+  const sampleBatches = [];
+  let extractedVideo = 0;
+  let extractedAudio = 0;
+
+  mp4file.onSamples = (id, user, samples) => {
+    sampleBatches.push({ id, user, samples });
+  };
+
+  mp4file.setExtractionOptions(videoTrack.id, 'video', { nbSamples: 45 });
+  if (canKeepAudio) {
+    mp4file.setExtractionOptions(audioTrack.id, 'audio', { nbSamples: 150 });
+  }
+
+  const seekInfo = mp4file.seek(0, true);
+  mp4file.start();
+
+  const waitForQueues = async () => {
+    while (
+      !fatalError &&
+      !signal?.aborted &&
+      (decoder.decodeQueueSize > MAX_QUEUE_DEPTH || encoder.encodeQueueSize > MAX_QUEUE_DEPTH)
+    ) {
+      await new Promise((r) => setTimeout(r, 8));
+    }
+  };
+
+  const reportProgress = () => {
+    if (!onProgress) return;
+    const elapsedSec = Math.max(0.05, (performance.now() - startTime) / 1000);
+    const progressRatio = Math.min(0.99, (decodedCount * 0.4 + encodedCount * 0.6) / totalVideoSamples);
+    const fps = encodedCount / elapsedSec;
+    const videoProcessedSec = (encodedCount / totalVideoSamples) * (meta.durationSec || 0);
+    const realtimeFactor = videoProcessedSec / elapsedSec;
+    const remainingSec =
+      encodedCount > 5 && encodedCount < totalVideoSamples
+        ? (totalVideoSamples - encodedCount) / Math.max(1, fps)
+        : 0;
+
+    onProgress({
+      percent: progressRatio * 100,
+      encodedFrames: encodedCount,
+      totalFrames: totalVideoSamples,
+      fps,
+      realtimeFactor,
+      remainingSec,
+    });
+  };
+
+  const drainBatches = async () => {
+    while (sampleBatches.length > 0) {
+      if (signal?.aborted) {
+        throw new DOMException('用户取消了操作', 'AbortError');
+      }
+      if (fatalError) throw fatalError;
+
+      const batch = sampleBatches.shift();
+      const { id, user, samples } = batch;
+      if (!samples || samples.length === 0) continue;
+
+      if (user === 'audio') {
+        for (let i = 0; i < samples.length; i++) {
+          const sample = samples[i];
+          const tsUs = Math.round((sample.cts / sample.timescale) * 1_000_000);
+          const durUs = Math.round((sample.duration / sample.timescale) * 1_000_000);
+
+          let chunkMeta;
+          if (!audioMetaSent) {
+            audioMetaSent = true;
+            chunkMeta = {
+              decoderConfig: {
+                codec: audioTrack.codec || (audioTrack.muxerCodec === 'aac' ? 'mp4a.40.2' : 'opus'),
+                sampleRate: audioTrack.sampleRate,
+                numberOfChannels: audioTrack.channelCount,
+                ...(audioTrack.description ? { description: audioTrack.description } : {}),
+              },
+            };
+          }
+
+          muxer.addAudioChunkRaw(sample.data, 'key', tsUs, durUs, chunkMeta);
+          audioPassedCount++;
+        }
+        extractedAudio += samples.length;
+        mp4file.releaseUsedSamples(id, samples[samples.length - 1].number);
+      } else if (user === 'video') {
+        for (let i = 0; i < samples.length; i++) {
+          if (signal?.aborted) {
+            throw new DOMException('用户取消了操作', 'AbortError');
+          }
+          if (fatalError) throw fatalError;
+
+          await waitForQueues();
+          if (signal?.aborted) {
+            throw new DOMException('用户取消了操作', 'AbortError');
+          }
+          if (fatalError) throw fatalError;
+
+          const sample = samples[i];
+          const tsUs = Math.round((sample.cts / sample.timescale) * 1_000_000);
+          const durUs = Math.round((sample.duration / sample.timescale) * 1_000_000);
+
+          const chunk = new EncodedVideoChunk({
+            type: sample.is_sync ? 'key' : 'delta',
+            timestamp: tsUs,
+            duration: durUs,
+            data: sample.data,
+          });
+          decoder.decode(chunk);
+          extractedVideo++;
+
+          if (i % 10 === 9) {
+            reportProgress();
+          }
+        }
+        mp4file.releaseUsedSamples(id, samples[samples.length - 1].number);
+        reportProgress();
+      }
+    }
+  };
+
+  try {
+    // Drain any initial samples already buffered during Phase 1 (faststart files)
+    await drainBatches();
+
+    let pos = seekInfo && typeof seekInfo.offset === 'number' ? seekInfo.offset : 0;
+    const expectedAudio = canKeepAudio ? audioTrack.sampleCount : 0;
+
+    while (
+      pos < file.size &&
+      (extractedVideo < totalVideoSamples || extractedAudio < expectedAudio)
+    ) {
+      if (signal?.aborted) {
+        throw new DOMException('用户取消了操作', 'AbortError');
+      }
+      if (fatalError) throw fatalError;
+
+      const end = Math.min(file.size, pos + READ_CHUNK_BYTES);
+      const ab = await file.slice(pos, end).arrayBuffer();
+      ab.fileStart = pos;
+      mp4file.appendBuffer(ab);
+      pos = end;
+
+      await drainBatches();
+    }
+
+    mp4file.flush();
+    await drainBatches();
+
+    if (fatalError) throw fatalError;
+    if (signal?.aborted) {
+      throw new DOMException('用户取消了操作', 'AbortError');
+    }
+
+    if (onLog) onLog('等待硬件编解码器输出剩余帧并写入标准 MP4 索引...');
+    await decoder.flush();
+    decoder.close();
+
+    if (fatalError) throw fatalError;
+    await encoder.flush();
+    encoder.close();
+
+    if (fatalError) throw fatalError;
+    if (encodedCount === 0) {
+      throw new Error('视频编码器未输出任何有效帧，请确认源文件没有损坏。');
+    }
+
+    muxer.finalize();
+    const mp4Blob = new Blob([target.buffer], { type: 'video/mp4' });
+    const elapsedSec = (performance.now() - startTime) / 1000;
+
+    if (onLog) {
+      onLog(
+        `压缩完成！输出 ${encodedCount} 帧视频${canKeepAudio ? ` + ${audioPassedCount} 帧原音轨` : ''}，耗时 ${elapsedSec.toFixed(1)} 秒。`
+      );
+    }
+
+    return {
+      blob: mp4Blob,
+      originalSize: file.size,
+      compressedSize: mp4Blob.size,
+      videoFrames: encodedCount,
+      audioFrames: audioPassedCount,
+      width: targetWidth,
+      height: targetHeight,
+      elapsedSec,
+    };
+  } catch (err) {
+    try {
+      if (decoder.state !== 'closed') decoder.close();
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      if (encoder.state !== 'closed') encoder.close();
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}

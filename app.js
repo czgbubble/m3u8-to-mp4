@@ -1,7 +1,8 @@
-import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.3.0';
-import { createStreamingTransmuxer } from './transmuxer.js?v=1.3.0';
+import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.4.0';
+import { createStreamingTransmuxer } from './transmuxer.js?v=1.4.0';
+import { initCompressorUI } from './compress-ui.js?v=1.4.0';
 
-const APP_VERSION = 'v1.3.0';
+const APP_VERSION = 'v1.4.0';
 const SAMPLE_STREAM_URL = 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8';
 const MAX_SEGMENT_RETRIES = 3;
 const AUTO_PREVIEW_MAX_BYTES = 40 * 1024 * 1024; // 40 MB on desktop; always opt-in on iOS
@@ -884,4 +885,43 @@ dom.sampleBtn.addEventListener('click', () => {
   state.filenameEditedByUser = true;
   dom.filenameInput.value = 'big_buck_bunny.mp4';
   dom.parseForm.requestSubmit();
+});
+
+// ================= Top Dual-Mode Tab Switcher =================
+const tabM3u8 = document.getElementById('tab-m3u8');
+const tabCompress = document.getElementById('tab-compress');
+const panelM3u8 = document.getElementById('panel-m3u8');
+const panelCompress = document.getElementById('panel-compress');
+
+function switchMainTab(mode, updateHash = true) {
+  const isCompress = mode === 'compress';
+  tabM3u8.classList.toggle('is-active', !isCompress);
+  tabM3u8.setAttribute('aria-selected', String(!isCompress));
+  tabCompress.classList.toggle('is-active', isCompress);
+  tabCompress.setAttribute('aria-selected', String(isCompress));
+
+  panelM3u8.classList.toggle('hidden', isCompress);
+  panelCompress.classList.toggle('hidden', !isCompress);
+
+  if (updateHash && typeof history?.replaceState === 'function') {
+    history.replaceState(null, '', isCompress ? '#compress' : '#m3u8');
+  }
+}
+
+tabM3u8.addEventListener('click', () => switchMainTab('m3u8'));
+tabCompress.addEventListener('click', () => switchMainTab('compress'));
+
+if (location.hash === '#compress') {
+  switchMainTab('compress', false);
+}
+
+// Initialize Video Compressor Tab UI
+initCompressorUI({
+  isIOS,
+  isInAppBrowser,
+  supportsMp4FileShare,
+  formatBytes,
+  formatDuration,
+  showNotice,
+  triggerBlobDownload,
 });
