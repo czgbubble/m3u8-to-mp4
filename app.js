@@ -1,6 +1,7 @@
-import { parseM3U8, suggestFilename } from './hls-parser.js';
-import { transmuxToMp4Parts } from './transmuxer.js';
+import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.1.0';
+import { transmuxToMp4Parts } from './transmuxer.js?v=1.1.0';
 
+const APP_VERSION = 'v1.1.0';
 const SAMPLE_STREAM_URL = 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8';
 const MAX_SEGMENT_RETRIES = 3;
 
@@ -474,7 +475,7 @@ async function handleDownloadAndTransmux() {
   dom.metricEta.textContent = '-';
 
   const startTime = performance.now();
-  appendLog(`开始处理：${playlist.url}`);
+  appendLog(`版本：${APP_VERSION} · 开始处理：${playlist.url}`);
   appendLog(`分片总数：${totalSegments}，并发数：${concurrency}，输出文件：${outputFilename}`);
 
   try {
