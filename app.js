@@ -1,8 +1,8 @@
-import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.4.2';
-import { createStreamingTransmuxer } from './transmuxer.js?v=1.4.2';
-import { initCompressorUI } from './compress-ui.js?v=1.4.2';
+import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.4.3';
+import { createStreamingTransmuxer } from './transmuxer.js?v=1.4.3';
+import { initCompressorUI } from './compress-ui.js?v=1.4.3';
 
-const APP_VERSION = 'v1.4.2';
+const APP_VERSION = 'v1.4.3';
 const SAMPLE_STREAM_URL = 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8';
 const MAX_SEGMENT_RETRIES = 3;
 const AUTO_PREVIEW_MAX_BYTES = 40 * 1024 * 1024; // 40 MB on desktop; always opt-in on iOS

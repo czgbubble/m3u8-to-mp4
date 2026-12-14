@@ -5,9 +5,9 @@ import {
   estimateOutputBytes,
   inspectVideoFile,
   isWebCodecsSupported,
-} from './video-compressor.js?v=1.4.2';
+} from './video-compressor.js?v=1.4.3';
 
-const APP_VERSION = 'v1.4.2';
+const APP_VERSION = 'v1.4.3';
 const AUTO_PREVIEW_MAX_BYTES = 40 * 1024 * 1024;
 
 let mp4boxPromise = null;
@@ -28,7 +28,7 @@ function loadMP4Box() {
 
   mp4boxPromise = new Promise((resolve, reject) => {
     const script = document.createElement('script');
-    script.src = './vendor/mp4box.all.min.js?v=1.4.2';
+    script.src = './vendor/mp4box.all.min.js?v=1.4.3';
     script.async = true;
     script.onload = () => {
       const resolved = resolveGlobalMP4Box();
@@ -50,7 +50,7 @@ function loadMP4Box() {
 
 function loadMp4Muxer() {
   if (!mp4MuxerPromise) {
-    mp4MuxerPromise = import('./vendor/mp4-muxer.mjs?v=1.4.2');
+    mp4MuxerPromise = import('./vendor/mp4-muxer.mjs?v=1.4.3');
   }
   return mp4MuxerPromise;
 }
@@ -104,6 +104,7 @@ export function initCompressorUI({
     metricEst: document.getElementById('compress-metric-est'),
     metricEta: document.getElementById('compress-metric-eta'),
     logDetails: document.getElementById('compress-log-details'),
+    copyLogBtn: document.getElementById('compress-copy-log-btn'),
     logConsole: document.getElementById('compress-log-console'),
 
     resultSection: document.getElementById('compress-result-section'),
@@ -581,5 +582,19 @@ export function initCompressorUI({
 
   dom.saveLink.addEventListener('click', (event) => {
     if (!state.mp4ObjectUrl) event.preventDefault();
+  });
+
+  dom.copyLogBtn?.addEventListener('click', async () => {
+    const text = dom.logConsole.textContent || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      dom.copyLogBtn.textContent = '已复制';
+      setTimeout(() => {
+        dom.copyLogBtn.textContent = '一键复制日志';
+      }, 1500);
+    } catch {
+      dom.copyLogBtn.textContent = '请手动长按日志复制';
+    }
   });
 }
