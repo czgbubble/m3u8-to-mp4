@@ -8,7 +8,12 @@ import {
   parseM3U8,
   suggestFilename,
 } from '../hls-parser.js';
-import { isIsoBmff, isMpegTs, transmuxToMp4Parts } from '../transmuxer.js';
+import {
+  createStreamingTransmuxer,
+  isIsoBmff,
+  isMpegTs,
+  transmuxToMp4Parts,
+} from '../transmuxer.js';
 
 test('parseAttributes parses quoted commas and unquoted values', () => {
   const attrs = parseAttributes(
@@ -177,4 +182,27 @@ test('vendored mux-mp4.min.js loads in browser global mode and exposes Transmuxe
   const transmuxer = new sandbox.muxjs.Transmuxer({ remux: true, keepOriginalTimestamps: false });
   assert.equal(typeof transmuxer.push, 'function');
   assert.equal(typeof transmuxer.flush, 'function');
+});
+
+test('createStreamingTransmuxer compacts fMP4 segments into Blob batches', async () => {
+  const ftyp = new Uint8Array([0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  const moof1 = new Uint8Array([0, 0, 0, 8, 0x6d, 0x6f, 0x6f, 0x66]);
+  const moof2 = new Uint8Array([0, 0, 0, 8, 0x6d, 0x6f, 0x6f, 0x66]);
+
+  const streamer = createStreamingTransmuxer({
+    initMapData: ftyp,
+    isFmp4: true,
+    blobBatchBytes: 16,
+    compactToBlobs: true,
+  });
+
+  streamer.pushSegment(moof1);
+  streamer.pushSegment(moof2);
+
+  const result = streamer.finish();
+  assert.equal(result.mode, 'fmp4-passthrough');
+  assert.equal(result.totalBytes, 28);
+  assert.ok(result.blob instanceof Blob);
+  assert.equal(result.blob.size, 28);
+  assert.equal(result.parts.length, 2);
 });

@@ -680,6 +680,35 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+.range-bar {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.range-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.range-input {
+  width: 96px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.range-sep {
+  font-size: 0.8125rem;
+  color: var(--ink-secondary);
+}
+
+.preview-toggle-wrap {
+  margin-bottom: 12px;
+}
+
 .preview-frame {
   border-radius: var(--radius-md);
   overflow: hidden;

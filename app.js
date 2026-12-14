@@ -1,9 +1,10 @@
-import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.1.0';
-import { transmuxToMp4Parts } from './transmuxer.js?v=1.1.0';
+import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.2.0';
+import { createStreamingTransmuxer } from './transmuxer.js?v=1.2.0';
 
-const APP_VERSION = 'v1.1.0';
+const APP_VERSION = 'v1.2.0';
 const SAMPLE_STREAM_URL = 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8';
 const MAX_SEGMENT_RETRIES = 3;
+const AUTO_PREVIEW_MAX_BYTES = 40 * 1024 * 1024; // 40 MB on desktop; always opt-in on iOS
 
 const dom = {
   parseForm: document.getElementById('parse-form'),
@@ -26,10 +27,12 @@ const dom = {
   statDuration: document.getElementById('stat-duration'),
   statStreamType: document.getElementById('stat-stream-type'),
   statEngine: document.getElementById('stat-engine'),
+  rangeStart: document.getElementById('range-start'),
+  rangeEnd: document.getElementById('range-end'),
+  rangeSummary: document.getElementById('range-summary'),
   mediaWarning: document.getElementById('media-warning'),
   downloadBtn: document.getElementById('download-btn'),
   cancelBtn: document.getElementById('cancel-btn'),
-  fallbackTsBtn: document.getElementById('fallback-ts-btn'),
 
   progressSection: document.getElementById('progress-section'),
   stageText: document.getElementById('stage-text'),
@@ -48,6 +51,9 @@ const dom = {
   shareMp4Btn: document.getElementById('share-mp4-btn'),
   saveMp4Link: document.getElementById('save-mp4-link'),
   resultIosHint: document.getElementById('result-ios-hint'),
+  previewToggleWrap: document.getElementById('preview-toggle-wrap'),
+  loadPreviewBtn: document.getElementById('load-preview-btn'),
+  previewFrame: document.getElementById('preview-frame'),
   resetBtn: document.getElementById('reset-btn'),
   previewVideo: document.getElementById('preview-video'),
 };
@@ -58,12 +64,46 @@ const state = {
   masterPlaylist: null,
   selectedVariantIndex: -1,
   mediaPlaylist: null,
-  lastDownloadedSegments: null,
   mp4Blob: null,
   mp4ObjectUrl: null,
   outputFilename: 'video.mp4',
   filenameEditedByUser: false,
 };
+
+function isIOS() {
+  const ua = navigator.userAgent || '';
+  return (
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
+function isInAppBrowser() {
+  const ua = navigator.userAgent || '';
+  return /MicroMessenger|QQ\/|Weibo|DingTalk|AliApp|Aweme|BytedanceWebview|FBAN|FBAV|Line\//i.test(ua);
+}
+
+/**
+ * Feature-detect Web Share API file sharing using a 1-byte dummy file
+ * to avoid allocating/touching the real video Blob in memory.
+ */
+function supportsMp4FileShare() {
+  if (typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') {
+    return false;
+  }
+  if (typeof File !== 'function') return false;
+  try {
+    const dummy = new File([new Uint8Array(1)], 'test.mp4', { type: 'video/mp4' });
+    return navigator.canShare({ files: [dummy] });
+  } catch {
+    return false;
+  }
+}
+
+// Default to memory-safe concurrency on iOS
+if (isIOS()) {
+  dom.concurrencySelect.value = '3';
+}
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -148,39 +188,16 @@ function setProgress(percent, stageLabel, statusClass = '') {
   dom.progressBar.setAttribute('aria-valuenow', String(clamped));
 }
 
-function isIOS() {
-  const ua = navigator.userAgent || '';
-  return (
-    /iPad|iPhone|iPod/i.test(ua) ||
-    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
-  );
-}
-
-function isInAppBrowser() {
-  const ua = navigator.userAgent || '';
-  return /MicroMessenger|QQ\/|Weibo|DingTalk|AliApp|Aweme|BytedanceWebview|FBAN|FBAV|Line\//i.test(ua);
-}
-
-function canShareMp4File(blob, filename) {
-  if (typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') {
-    return false;
-  }
-  if (typeof File !== 'function') return false;
-  try {
-    const file = new File([blob], filename, { type: 'video/mp4' });
-    return navigator.canShare({ files: [file] });
-  } catch {
-    return false;
-  }
-}
-
 function revokePreviewUrl() {
   if (state.mp4ObjectUrl) {
     URL.revokeObjectURL(state.mp4ObjectUrl);
     state.mp4ObjectUrl = null;
   }
+  state.mp4Blob = null;
   dom.saveMp4Link.setAttribute('href', '#');
   dom.shareMp4Btn.classList.add('hidden');
+  dom.previewToggleWrap.classList.add('hidden');
+  dom.previewFrame.classList.add('hidden');
   showNotice(dom.resultIosHint, '', '');
   dom.previewVideo.removeAttribute('src');
   dom.previewVideo.load();
@@ -193,6 +210,8 @@ function setBusy(busy) {
   dom.sampleBtn.disabled = busy;
   dom.concurrencySelect.disabled = busy;
   dom.downloadBtn.disabled = busy;
+  dom.rangeStart.disabled = busy;
+  dom.rangeEnd.disabled = busy;
   dom.clearUrlBtn.classList.toggle('hidden', busy || !dom.urlInput.value);
 
   const variantButtons = dom.variantList.querySelectorAll('button');
@@ -201,15 +220,46 @@ function setBusy(busy) {
   });
 }
 
-function triggerBlobDownload(blob, filename) {
-  const url = URL.createObjectURL(blob);
+function triggerBlobDownload(blobUrl, filename) {
   const a = document.createElement('a');
-  a.href = url;
+  a.href = blobUrl;
   a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+function getSelectedRange() {
+  if (!state.mediaPlaylist) return { startIdx: 0, endIdx: 0, count: 0, duration: 0 };
+  const total = state.mediaPlaylist.segments.length;
+  let start = Number.parseInt(dom.rangeStart.value, 10);
+  let end = Number.parseInt(dom.rangeEnd.value, 10);
+
+  if (!Number.isFinite(start) || start < 1) start = 1;
+  if (!Number.isFinite(end) || end > total) end = total;
+  if (start > total) start = total;
+  if (end < start) end = start;
+
+  let duration = 0;
+  for (let i = start - 1; i < end; i++) {
+    duration += state.mediaPlaylist.segments[i].duration || 0;
+  }
+
+  return {
+    startIdx: start - 1,
+    endIdx: end - 1,
+    startNum: start,
+    endNum: end,
+    count: end - start + 1,
+    duration,
+    isPartial: start > 1 || end < total,
+  };
+}
+
+function updateRangeSummary() {
+  if (!state.mediaPlaylist) return;
+  const r = getSelectedRange();
+  dom.rangeSummary.textContent = `已选 ${r.count} 个分片（约 ${formatDuration(r.duration)}）`;
 }
 
 async function fetchText(url, signal) {
@@ -313,14 +363,21 @@ function renderVariants(masterPlaylist) {
 
 function renderMediaSummary(mediaPlaylist) {
   state.mediaPlaylist = mediaPlaylist;
-  state.lastDownloadedSegments = null;
-  dom.fallbackTsBtn.classList.add('hidden');
+  const total = mediaPlaylist.segments.length;
 
-  dom.statSegments.textContent = `${mediaPlaylist.segments.length} 个`;
+  dom.statSegments.textContent = `${total} 个`;
   dom.statDuration.textContent = formatDuration(mediaPlaylist.totalDuration);
   dom.statStreamType.textContent = mediaPlaylist.isLive ? '直播 / 滚动流' : '点播 VOD';
-  dom.statEngine.textContent = mediaPlaylist.isFmp4 ? 'fMP4 直接合并' : 'mux.js 无损封装';
+  dom.statEngine.textContent = mediaPlaylist.isFmp4 ? 'fMP4 流式合并' : 'mux.js 流式封装';
   dom.mediaFormatBadge.textContent = mediaPlaylist.isFmp4 ? 'fMP4 (.m4s)' : 'MPEG-TS (.ts)';
+
+  dom.rangeStart.min = '1';
+  dom.rangeStart.max = String(total);
+  dom.rangeStart.value = '1';
+  dom.rangeEnd.min = '1';
+  dom.rangeEnd.max = String(total);
+  dom.rangeEnd.value = String(total);
+  updateRangeSummary();
 
   const warnings = [];
   if (mediaPlaylist.isLive) {
@@ -328,6 +385,11 @@ function renderMediaSummary(mediaPlaylist) {
   }
   if (mediaPlaylist.hasDiscontinuity) {
     warnings.push('播放列表包含 #EXT-X-DISCONTINUITY 断点标记，部分播放器在断点处可能出现轻微时间轴跳变。');
+  }
+  if (isIOS() && (total > 150 || mediaPlaylist.totalDuration > 720)) {
+    warnings.push(
+      '提示：该视频分片较多。iOS 浏览器单标签页内存有限（通常约 150~250MB），如完整下载触发页面刷新，建议在上方「下载分片范围」里分段下载或选择较低清晰度。'
+    );
   }
 
   showNotice(dom.mediaWarning, 'warning', warnings.join(' '));
@@ -398,7 +460,6 @@ async function handleParseSubmit(event) {
     return;
   }
 
-  // Reset previous state
   showNotice(dom.globalNotice, '', '');
   showNotice(dom.variantWarning, '', '');
   showNotice(dom.mediaWarning, '', '');
@@ -406,14 +467,11 @@ async function handleParseSubmit(event) {
   dom.mediaSection.classList.add('hidden');
   dom.progressSection.classList.add('hidden');
   dom.resultSection.classList.add('hidden');
-  dom.fallbackTsBtn.classList.add('hidden');
   revokePreviewUrl();
 
   state.masterPlaylist = null;
   state.selectedVariantIndex = -1;
   state.mediaPlaylist = null;
-  state.lastDownloadedSegments = null;
-  state.mp4Blob = null;
 
   if (!state.filenameEditedByUser || !dom.filenameInput.value.trim()) {
     dom.filenameInput.value = suggestFilename(validatedUrl.href);
@@ -431,7 +489,6 @@ async function handleParseSubmit(event) {
       renderVariants(parsed);
       setBusy(false);
       dom.parseBtn.textContent = '解析链接';
-      // Automatically load the highest quality variant
       await selectVariant(0);
       return;
     }
@@ -449,15 +506,23 @@ async function handleDownloadAndTransmux() {
   if (state.isBusy || !state.mediaPlaylist) return;
 
   const playlist = state.mediaPlaylist;
-  const totalSegments = playlist.segments.length;
-  const concurrency = Math.max(1, Number.parseInt(dom.concurrencySelect.value, 10) || 6);
-  const outputFilename = normalizeOutputFilename(dom.filenameInput.value);
+  const range = getSelectedRange();
+  dom.rangeStart.value = String(range.startNum);
+  dom.rangeEnd.value = String(range.endNum);
+  updateRangeSummary();
+
+  const targetSegments = playlist.segments.slice(range.startIdx, range.endIdx + 1);
+  const totalSegments = targetSegments.length;
+  const concurrency = Math.max(1, Number.parseInt(dom.concurrencySelect.value, 10) || 3);
+
+  let outputFilename = normalizeOutputFilename(dom.filenameInput.value);
+  if (range.isPartial && !/_p\d+-\d+\.mp4$/i.test(outputFilename)) {
+    outputFilename = outputFilename.replace(/\.mp4$/i, `_p${range.startNum}-${range.endNum}.mp4`);
+  }
   state.outputFilename = outputFilename;
-  dom.filenameInput.value = outputFilename;
 
   showNotice(dom.globalNotice, '', '');
   dom.resultSection.classList.add('hidden');
-  dom.fallbackTsBtn.classList.add('hidden');
   revokePreviewUrl();
   clearLogs();
 
@@ -468,7 +533,7 @@ async function handleDownloadAndTransmux() {
   setBusy(true);
   dom.cancelBtn.classList.remove('hidden');
   dom.progressSection.classList.remove('hidden');
-  setProgress(0, '准备下载分片...');
+  setProgress(0, '准备边下边封装...');
   dom.metricSegments.textContent = `0 / ${totalSegments}`;
   dom.metricBytes.textContent = '0 MB';
   dom.metricSpeed.textContent = '-';
@@ -476,7 +541,11 @@ async function handleDownloadAndTransmux() {
 
   const startTime = performance.now();
   appendLog(`版本：${APP_VERSION} · 开始处理：${playlist.url}`);
-  appendLog(`分片总数：${totalSegments}，并发数：${concurrency}，输出文件：${outputFilename}`);
+  appendLog(
+    `分片范围：${range.startNum}~${range.endNum}（共 ${totalSegments} 个），并发数：${concurrency}，输出：${outputFilename}`
+  );
+
+  let streamer = null;
 
   try {
     // 1. Optional fMP4 init map
@@ -491,91 +560,163 @@ async function handleDownloadAndTransmux() {
       );
     }
 
-    // 2. Concurrent segment download
-    const segmentBuffers = new Array(totalSegments);
-    let nextIdx = 0;
-    let completed = 0;
-    let downloadedBytes = initMapData ? initMapData.byteLength : 0;
+    // 2. Create incremental streaming transmuxer (frees raw segments immediately as they arrive)
+    streamer = createStreamingTransmuxer({
+      initMapData,
+      isFmp4: playlist.isFmp4,
+      onLog: appendLog,
+      // Smaller 4 MB blob compaction batches on iOS to keep JS heap minimal
+      blobBatchBytes: isIOS() ? 4 * 1024 * 1024 : 8 * 1024 * 1024,
+    });
+    initMapData = null;
 
-    const updateDownloadMetrics = () => {
+    // 3. Sliding-window concurrent download + sequential in-order transmux
+    const readyMap = new Map();
+    const maxWindow = Math.max(concurrency * 2, 4);
+    let nextFetchIdx = 0;
+    let nextTransmuxIdx = 0;
+    let downloadedCount = 0;
+    let downloadedBytes = 0;
+    let fatalError = null;
+    let draining = false;
+
+    const windowWaiters = [];
+    const wakeWindowWaiters = () => {
+      while (windowWaiters.length > 0) {
+        const resolve = windowWaiters.shift();
+        resolve();
+      }
+    };
+
+    const waitForWindowSlot = () =>
+      new Promise((resolve) => {
+        if (signal.aborted || fatalError || nextFetchIdx - nextTransmuxIdx < maxWindow) {
+          resolve();
+          return;
+        }
+        windowWaiters.push(resolve);
+      });
+
+    const updateProgressMetrics = () => {
       const elapsedSec = Math.max(0.05, (performance.now() - startTime) / 1000);
       const speedBps = downloadedBytes / elapsedSec;
-      const downloadRatio = completed / totalSegments;
-      const weightedPercent = downloadRatio * 85; // 0% -> 85% download, 85% -> 100% transmux
+      const pct = ((downloadedCount * 0.7 + nextTransmuxIdx * 0.3) / totalSegments) * 99;
 
-      setProgress(weightedPercent, `正在并发下载分片 (${completed}/${totalSegments})...`);
-      dom.metricSegments.textContent = `${completed} / ${totalSegments}`;
+      setProgress(
+        pct,
+        `边下边封装 · 已下 ${downloadedCount}/${totalSegments} · 已封 ${nextTransmuxIdx}/${totalSegments}`
+      );
+      dom.metricSegments.textContent = `${nextTransmuxIdx} / ${totalSegments}`;
       dom.metricBytes.textContent = formatBytes(downloadedBytes);
       dom.metricSpeed.textContent = `${formatBytes(speedBps)}/s`;
 
-      if (completed > 0 && completed < totalSegments) {
-        const remainingSegments = totalSegments - completed;
-        const avgSecPerSeg = elapsedSec / completed;
-        dom.metricEta.textContent = formatDuration(remainingSegments * avgSecPerSeg);
-      } else if (completed === totalSegments) {
-        dom.metricEta.textContent = '00:00';
+      if (downloadedCount > 0 && downloadedCount < totalSegments) {
+        const remaining = totalSegments - downloadedCount;
+        dom.metricEta.textContent = formatDuration((elapsedSec / downloadedCount) * remaining);
+      } else {
+        dom.metricEta.textContent = '收尾中';
+      }
+    };
+
+    const drainReadySegments = async () => {
+      if (draining) return;
+      draining = true;
+      try {
+        while (readyMap.has(nextTransmuxIdx)) {
+          if (signal.aborted || fatalError) break;
+          const segData = readyMap.get(nextTransmuxIdx);
+          readyMap.delete(nextTransmuxIdx);
+
+          // Feed into mux.js immediately and drop reference right away
+          streamer.pushSegment(segData);
+          nextTransmuxIdx++;
+          updateProgressMetrics();
+          wakeWindowWaiters();
+
+          // Yield every 2 segments so browser stays responsive and can GC promptly
+          if (nextTransmuxIdx % 2 === 0) {
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+      } catch (err) {
+        fatalError = err;
+        abortController.abort();
+        wakeWindowWaiters();
+      } finally {
+        draining = false;
       }
     };
 
     const worker = async () => {
       while (true) {
-        if (signal.aborted) {
-          throw new DOMException('用户取消了操作', 'AbortError');
+        if (signal.aborted || fatalError) break;
+
+        while (nextFetchIdx - nextTransmuxIdx >= maxWindow && !signal.aborted && !fatalError) {
+          await waitForWindowSlot();
         }
-        const current = nextIdx++;
+        if (signal.aborted || fatalError) break;
+
+        const current = nextFetchIdx++;
         if (current >= totalSegments) break;
 
-        const seg = playlist.segments[current];
-        const data = await fetchBinaryWithRetry(seg.url, seg.byteRange, signal, appendLog);
-        segmentBuffers[current] = data;
-        completed++;
+        const seg = targetSegments[current];
+        let data;
+        try {
+          data = await fetchBinaryWithRetry(seg.url, seg.byteRange, signal, appendLog);
+        } catch (err) {
+          if (!fatalError) fatalError = err;
+          abortController.abort();
+          wakeWindowWaiters();
+          throw err;
+        }
+        if (signal.aborted || fatalError) break;
+
+        readyMap.set(current, data);
+        downloadedCount++;
         downloadedBytes += data.byteLength;
-        updateDownloadMetrics();
+        updateProgressMetrics();
+
+        // Drain contiguous ready segments into mux.js immediately
+        await drainReadySegments();
       }
     };
 
     const workerCount = Math.min(concurrency, totalSegments);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
-    state.lastDownloadedSegments = segmentBuffers;
-    appendLog(`分片全部下载完成，总大小 ${formatBytes(downloadedBytes)}。`);
+    // Final drain in case any segments arrived right as workers exited
+    await drainReadySegments();
+    readyMap.clear();
 
-    // 3. Transmux to MP4 using mux.js (or fMP4 passthrough)
-    setProgress(86, '正在使用 mux.js 无损封装 MP4...');
-    dom.metricEta.textContent = '封装中';
+    if (fatalError) {
+      throw fatalError;
+    }
+    if (signal.aborted) {
+      throw new DOMException('用户取消了操作', 'AbortError');
+    }
 
-    const result = await transmuxToMp4Parts({
-      segments: segmentBuffers,
-      initMapData,
-      isFmp4: playlist.isFmp4,
-      signal,
-      onLog: appendLog,
-      onProgress: (done, total) => {
-        const pct = 86 + (done / total) * 14;
-        setProgress(pct, `正在无损封装 MP4 (${done}/${total})...`);
-      },
-    });
+    // 4. Finalize MP4 Blob (internal mux.js buffers are freed inside finish())
+    setProgress(99, '正在生成最终 MP4 文件...');
+    const result = streamer.finish();
+    streamer = null;
 
-    const mp4Blob = new Blob(result.parts, { type: 'video/mp4' });
+    const mp4Blob = result.blob;
     state.mp4Blob = mp4Blob;
     state.mp4ObjectUrl = URL.createObjectURL(mp4Blob);
-    // Free raw segment buffers immediately to reduce memory pressure on iOS Safari
-    state.lastDownloadedSegments = null;
 
     const totalElapsed = ((performance.now() - startTime) / 1000).toFixed(1);
     setProgress(100, 'MP4 封装完成', 'success');
     dom.metricEta.textContent = `耗时 ${totalElapsed}s`;
 
     appendLog(
-      `封装成功！模式：${result.mode === 'fmp4-passthrough' ? 'fMP4 直接合并' : 'mux.js 无损重封装'}，最终文件大小：${formatBytes(mp4Blob.size)}，总耗时 ${totalElapsed} 秒。`
+      `封装成功！模式：${result.mode === 'fmp4-passthrough' ? 'fMP4 流式合并' : 'mux.js 流式封装'}，最终大小：${formatBytes(mp4Blob.size)}，总耗时 ${totalElapsed} 秒。`
     );
 
-    // Configure native <a download> link using persistent object URL
+    // Configure native <a download> link
     dom.saveMp4Link.href = state.mp4ObjectUrl;
     dom.saveMp4Link.download = outputFilename;
 
-    // Show Web Share button (Save to Photos / Files) when supported (e.g. iOS Safari)
-    const shareSupported = canShareMp4File(mp4Blob, outputFilename);
+    const shareSupported = supportsMp4FileShare();
     dom.shareMp4Btn.classList.toggle('hidden', !shareSupported);
     dom.saveMp4Link.classList.toggle('btn-primary', !shareSupported);
     dom.saveMp4Link.classList.toggle('btn-secondary', shareSupported);
@@ -591,30 +732,43 @@ async function handleDownloadAndTransmux() {
         showNotice(
           dom.resultIosHint,
           'info',
-          'iOS 浏览器不支持自动弹出下载。请点击上方「存到相册 / 分享」（在系统菜单中选择「存储视频」或「存储到“文件”」），或点击「下载 MP4 文件」。'
+          '已为你启用低内存模式并跳过自动预览。请直接点击上方「存到相册 / 分享」（选「存储视频」或「存储到“文件”」），或点击「下载 MP4 文件」。'
         );
       } else {
         showNotice(
           dom.resultIosHint,
           'info',
-          'iOS 浏览器不支持自动弹出下载，请手动点击上方「下载 MP4 文件」按钮保存。'
+          'iOS 浏览器不支持自动弹出下载，请直接点击上方「下载 MP4 文件」按钮保存。'
         );
       }
     } else {
       showNotice(dom.resultIosHint, '', '');
     }
 
-    // Render result & preview and scroll into view on mobile
     dom.resultMeta.textContent = `${outputFilename} · ${formatBytes(mp4Blob.size)} · 耗时 ${totalElapsed}s`;
-    dom.previewVideo.src = state.mp4ObjectUrl;
+
+    // On iOS or large files, keep <video> opt-in to avoid WebKit AVFoundation OOM reload!
+    if (isIOS() || mp4Blob.size > AUTO_PREVIEW_MAX_BYTES) {
+      dom.previewFrame.classList.add('hidden');
+      dom.previewToggleWrap.classList.remove('hidden');
+    } else {
+      dom.previewToggleWrap.classList.add('hidden');
+      dom.previewVideo.src = state.mp4ObjectUrl;
+      dom.previewFrame.classList.remove('hidden');
+    }
+
     dom.resultSection.classList.remove('hidden');
     dom.resultSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
-    // On desktop browsers, trigger automatic download (iOS blocks async programmatic downloads)
     if (!isIOS()) {
-      triggerBlobDownload(mp4Blob, outputFilename);
+      triggerBlobDownload(state.mp4ObjectUrl, outputFilename);
     }
   } catch (err) {
+    if (streamer) {
+      streamer.dispose();
+      streamer = null;
+    }
+
     if (err?.name === 'AbortError') {
       setProgress(0, '任务已取消');
       appendLog('用户主动取消了下载/封装任务。');
@@ -624,11 +778,6 @@ async function handleDownloadAndTransmux() {
       appendLog(`错误：${msg}`);
       dom.logDetails.open = true;
       showNotice(dom.globalNotice, 'error', msg);
-
-      // If all segments downloaded fine but mux.js failed (e.g. HEVC codec), offer raw TS download
-      if (state.lastDownloadedSegments && !playlist.isFmp4) {
-        dom.fallbackTsBtn.classList.remove('hidden');
-      }
     }
   } finally {
     state.abortController = null;
@@ -643,22 +792,12 @@ function handleCancel() {
   }
 }
 
-function handleFallbackTsDownload() {
-  if (!state.lastDownloadedSegments) return;
-  const tsBlob = new Blob(state.lastDownloadedSegments, { type: 'video/mp2t' });
-  const tsFilename = state.outputFilename.replace(/\.mp4$/i, '.ts');
-  triggerBlobDownload(tsBlob, tsFilename);
-  appendLog(`已导出原始合并 TS 文件：${tsFilename}（${formatBytes(tsBlob.size)}）`);
-}
-
 function handleReset() {
   if (state.isBusy) return;
   revokePreviewUrl();
   state.masterPlaylist = null;
   state.selectedVariantIndex = -1;
   state.mediaPlaylist = null;
-  state.lastDownloadedSegments = null;
-  state.mp4Blob = null;
   state.filenameEditedByUser = false;
 
   dom.urlInput.value = '';
@@ -671,7 +810,6 @@ function handleReset() {
   dom.mediaSection.classList.add('hidden');
   dom.progressSection.classList.add('hidden');
   dom.resultSection.classList.add('hidden');
-  dom.fallbackTsBtn.classList.add('hidden');
   clearLogs();
   dom.urlInput.focus();
 }
@@ -680,8 +818,17 @@ function handleReset() {
 dom.parseForm.addEventListener('submit', handleParseSubmit);
 dom.downloadBtn.addEventListener('click', handleDownloadAndTransmux);
 dom.cancelBtn.addEventListener('click', handleCancel);
-dom.fallbackTsBtn.addEventListener('click', handleFallbackTsDownload);
 dom.resetBtn.addEventListener('click', handleReset);
+
+dom.rangeStart.addEventListener('input', updateRangeSummary);
+dom.rangeEnd.addEventListener('input', updateRangeSummary);
+
+dom.loadPreviewBtn.addEventListener('click', () => {
+  if (!state.mp4ObjectUrl) return;
+  dom.previewToggleWrap.classList.add('hidden');
+  dom.previewVideo.src = state.mp4ObjectUrl;
+  dom.previewFrame.classList.remove('hidden');
+});
 
 dom.shareMp4Btn.addEventListener('click', async () => {
   if (!state.mp4Blob) return;
