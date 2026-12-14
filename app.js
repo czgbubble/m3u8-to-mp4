@@ -44,7 +44,9 @@ const dom = {
 
   resultSection: document.getElementById('result-section'),
   resultMeta: document.getElementById('result-meta'),
-  saveMp4Btn: document.getElementById('save-mp4-btn'),
+  shareMp4Btn: document.getElementById('share-mp4-btn'),
+  saveMp4Link: document.getElementById('save-mp4-link'),
+  resultIosHint: document.getElementById('result-ios-hint'),
   resetBtn: document.getElementById('reset-btn'),
   previewVideo: document.getElementById('preview-video'),
 };
@@ -145,11 +147,40 @@ function setProgress(percent, stageLabel, statusClass = '') {
   dom.progressBar.setAttribute('aria-valuenow', String(clamped));
 }
 
+function isIOS() {
+  const ua = navigator.userAgent || '';
+  return (
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
+function isInAppBrowser() {
+  const ua = navigator.userAgent || '';
+  return /MicroMessenger|QQ\/|Weibo|DingTalk|AliApp|Aweme|BytedanceWebview|FBAN|FBAV|Line\//i.test(ua);
+}
+
+function canShareMp4File(blob, filename) {
+  if (typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') {
+    return false;
+  }
+  if (typeof File !== 'function') return false;
+  try {
+    const file = new File([blob], filename, { type: 'video/mp4' });
+    return navigator.canShare({ files: [file] });
+  } catch {
+    return false;
+  }
+}
+
 function revokePreviewUrl() {
   if (state.mp4ObjectUrl) {
     URL.revokeObjectURL(state.mp4ObjectUrl);
     state.mp4ObjectUrl = null;
   }
+  dom.saveMp4Link.setAttribute('href', '#');
+  dom.shareMp4Btn.classList.add('hidden');
+  showNotice(dom.resultIosHint, '', '');
   dom.previewVideo.removeAttribute('src');
   dom.previewVideo.load();
 }
@@ -527,6 +558,8 @@ async function handleDownloadAndTransmux() {
     const mp4Blob = new Blob(result.parts, { type: 'video/mp4' });
     state.mp4Blob = mp4Blob;
     state.mp4ObjectUrl = URL.createObjectURL(mp4Blob);
+    // Free raw segment buffers immediately to reduce memory pressure on iOS Safari
+    state.lastDownloadedSegments = null;
 
     const totalElapsed = ((performance.now() - startTime) / 1000).toFixed(1);
     setProgress(100, 'MP4 封装完成', 'success');
@@ -536,13 +569,50 @@ async function handleDownloadAndTransmux() {
       `封装成功！模式：${result.mode === 'fmp4-passthrough' ? 'fMP4 直接合并' : 'mux.js 无损重封装'}，最终文件大小：${formatBytes(mp4Blob.size)}，总耗时 ${totalElapsed} 秒。`
     );
 
-    // Render result & preview
+    // Configure native <a download> link using persistent object URL
+    dom.saveMp4Link.href = state.mp4ObjectUrl;
+    dom.saveMp4Link.download = outputFilename;
+
+    // Show Web Share button (Save to Photos / Files) when supported (e.g. iOS Safari)
+    const shareSupported = canShareMp4File(mp4Blob, outputFilename);
+    dom.shareMp4Btn.classList.toggle('hidden', !shareSupported);
+    dom.saveMp4Link.classList.toggle('btn-primary', !shareSupported);
+    dom.saveMp4Link.classList.toggle('btn-secondary', shareSupported);
+
+    if (isIOS()) {
+      if (isInAppBrowser()) {
+        showNotice(
+          dom.resultIosHint,
+          'warning',
+          '检测到当前为 App 内置浏览器，可能会拦截视频保存。请点击右上角菜单选择「在 Safari 浏览器中打开」后再保存。'
+        );
+      } else if (shareSupported) {
+        showNotice(
+          dom.resultIosHint,
+          'info',
+          'iOS 浏览器不支持自动弹出下载。请点击上方「存到相册 / 分享」（在系统菜单中选择「存储视频」或「存储到“文件”」），或点击「下载 MP4 文件」。'
+        );
+      } else {
+        showNotice(
+          dom.resultIosHint,
+          'info',
+          'iOS 浏览器不支持自动弹出下载，请手动点击上方「下载 MP4 文件」按钮保存。'
+        );
+      }
+    } else {
+      showNotice(dom.resultIosHint, '', '');
+    }
+
+    // Render result & preview and scroll into view on mobile
     dom.resultMeta.textContent = `${outputFilename} · ${formatBytes(mp4Blob.size)} · 耗时 ${totalElapsed}s`;
     dom.previewVideo.src = state.mp4ObjectUrl;
     dom.resultSection.classList.remove('hidden');
+    dom.resultSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
-    // Trigger automatic download
-    triggerBlobDownload(mp4Blob, outputFilename);
+    // On desktop browsers, trigger automatic download (iOS blocks async programmatic downloads)
+    if (!isIOS()) {
+      triggerBlobDownload(mp4Blob, outputFilename);
+    }
   } catch (err) {
     if (err?.name === 'AbortError') {
       setProgress(0, '任务已取消');
@@ -612,9 +682,29 @@ dom.cancelBtn.addEventListener('click', handleCancel);
 dom.fallbackTsBtn.addEventListener('click', handleFallbackTsDownload);
 dom.resetBtn.addEventListener('click', handleReset);
 
-dom.saveMp4Btn.addEventListener('click', () => {
-  if (state.mp4Blob) {
-    triggerBlobDownload(state.mp4Blob, state.outputFilename);
+dom.shareMp4Btn.addEventListener('click', async () => {
+  if (!state.mp4Blob) return;
+  try {
+    const file = new File([state.mp4Blob], state.outputFilename, { type: 'video/mp4' });
+    await navigator.share({
+      files: [file],
+      title: state.outputFilename,
+    });
+  } catch (err) {
+    if (err?.name !== 'AbortError') {
+      appendLog(`系统分享失败（${err?.message || err}），请改用「下载 MP4 文件」按钮。`);
+      showNotice(
+        dom.resultIosHint,
+        'warning',
+        '当前环境无法调起系统分享菜单，请直接点击「下载 MP4 文件」按钮保存。'
+      );
+    }
+  }
+});
+
+dom.saveMp4Link.addEventListener('click', (event) => {
+  if (!state.mp4ObjectUrl) {
+    event.preventDefault();
   }
 });
 

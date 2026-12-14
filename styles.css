@@ -314,6 +314,7 @@ body {
   font-family: var(--font-sans);
   font-size: 0.9rem;
   font-weight: 600;
+  text-decoration: none;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -661,6 +662,11 @@ body {
   overflow: hidden;
   background: hsl(220, 18%, 10%);
   border: 1px solid var(--border-subtle);
+}
+
+#result-ios-hint {
+  margin-top: 0;
+  margin-bottom: 16px;
 }
 
 .preview-video {

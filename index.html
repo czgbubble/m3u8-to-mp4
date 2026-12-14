@@ -226,14 +226,28 @@
               <p id="result-meta" class="result-meta"></p>
             </div>
             <div class="action-group">
-              <button type="button" id="save-mp4-btn" class="btn btn-primary btn-compact">
-                保存 MP4 文件
+              <button
+                type="button"
+                id="share-mp4-btn"
+                class="btn btn-primary btn-compact hidden"
+              >
+                存到相册 / 分享
               </button>
+              <a
+                id="save-mp4-link"
+                class="btn btn-primary btn-compact"
+                download="video.mp4"
+                href="#"
+              >
+                下载 MP4 文件
+              </a>
               <button type="button" id="reset-btn" class="btn btn-secondary btn-compact">
                 处理新链接
               </button>
             </div>
           </div>
+
+          <div id="result-ios-hint" class="notice-box is-info hidden"></div>
 
           <div class="preview-frame">
             <video
@@ -241,6 +255,7 @@
               class="preview-video"
               controls
               playsinline
+              webkit-playsinline
               preload="metadata"
             ></video>
           </div>
