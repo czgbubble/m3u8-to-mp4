@@ -137,7 +137,11 @@ export function extractVideoDescription(trak, MP4Box) {
   const entry = entries[0];
   const cfgBox = entry.avcC || entry.hvcC || entry.vpcC || entry.av1C;
   if (!cfgBox) return null;
-  const stream = new MP4Box.DataStream(undefined, 0, MP4Box.DataStream.BIG_ENDIAN);
+  const DataStreamCtor = MP4Box?.DataStream || globalThis.DataStream;
+  if (!DataStreamCtor) {
+    throw new Error('MP4Box DataStream 未加载，请刷新页面后重试。');
+  }
+  const stream = new DataStreamCtor(undefined, 0, DataStreamCtor.BIG_ENDIAN);
   cfgBox.write(stream);
   return new Uint8Array(stream.buffer, 8);
 }

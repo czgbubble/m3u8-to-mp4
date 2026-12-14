@@ -5,25 +5,35 @@ import {
   estimateOutputBytes,
   inspectVideoFile,
   isWebCodecsSupported,
-} from './video-compressor.js?v=1.4.0';
+} from './video-compressor.js?v=1.4.1';
 
-const APP_VERSION = 'v1.4.0';
+const APP_VERSION = 'v1.4.1';
 const AUTO_PREVIEW_MAX_BYTES = 40 * 1024 * 1024;
 
 let mp4boxPromise = null;
 let mp4MuxerPromise = null;
 
+function resolveGlobalMP4Box() {
+  if (!globalThis.MP4Box) return null;
+  return {
+    createFile: globalThis.MP4Box.createFile,
+    DataStream: globalThis.MP4Box.DataStream || globalThis.DataStream,
+  };
+}
+
 function loadMP4Box() {
-  if (globalThis.MP4Box) return Promise.resolve(globalThis.MP4Box);
+  const existing = resolveGlobalMP4Box();
+  if (existing) return Promise.resolve(existing);
   if (mp4boxPromise) return mp4boxPromise;
 
   mp4boxPromise = new Promise((resolve, reject) => {
     const script = document.createElement('script');
-    script.src = './vendor/mp4box.all.min.js?v=1.4.0';
+    script.src = './vendor/mp4box.all.min.js?v=1.4.1';
     script.async = true;
     script.onload = () => {
-      if (globalThis.MP4Box) {
-        resolve(globalThis.MP4Box);
+      const resolved = resolveGlobalMP4Box();
+      if (resolved && resolved.DataStream) {
+        resolve(resolved);
       } else {
         mp4boxPromise = null;
         reject(new Error('MP4Box 模块加载失败，请刷新页面重试。'));
@@ -40,7 +50,7 @@ function loadMP4Box() {
 
 function loadMp4Muxer() {
   if (!mp4MuxerPromise) {
-    mp4MuxerPromise = import('./vendor/mp4-muxer.mjs?v=1.4.0');
+    mp4MuxerPromise = import('./vendor/mp4-muxer.mjs?v=1.4.1');
   }
   return mp4MuxerPromise;
 }

@@ -393,3 +393,29 @@ test('vendored mp4-muxer.mjs imports cleanly and exposes Muxer and ArrayBufferTa
   assert.equal(typeof Mp4Muxer.Muxer, 'function');
   assert.equal(typeof Mp4Muxer.ArrayBufferTarget, 'function');
 });
+
+test('vendored mp4box.all.min.js loads in browser global mode with MP4Box.createFile and global DataStream', () => {
+  const code = readFileSync(new URL('../vendor/mp4box.all.min.js', import.meta.url), 'utf8');
+  const sandbox = {
+    Uint8Array,
+    Uint16Array,
+    Uint32Array,
+    Int8Array,
+    Int16Array,
+    Int32Array,
+    ArrayBuffer,
+    DataView,
+    TextDecoder,
+    TextEncoder,
+    console,
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+
+  vm.runInNewContext(code, sandbox);
+
+  assert.equal(typeof sandbox.MP4Box?.createFile, 'function');
+  assert.equal(typeof sandbox.DataStream, 'function');
+  assert.equal(sandbox.DataStream.BIG_ENDIAN, false);
+});
