@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>M3U8 转 MP4 — 纯前端无损 HLS 视频下载与封装工具</title>
+    <meta
+      name="description"
+      content="纯浏览器端运行的静态网页工具，输入支持跨域（CORS）的 .m3u8 播放列表地址，通过 mux.js 在本地无损封装并导出 MP4 文件，全程不经过任何服务器。"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="site-header">
+        <div>
+          <h1 class="brand-title">M3U8 转 MP4</h1>
+          <p class="brand-subtitle">
+            纯浏览器端无损封装 · 基于 mux.js · 音视频数据仅在本地处理
+          </p>
+        </div>
+        <a
+          class="repo-link"
+          href="https://github.com/czgbubble/m3u8-to-mp4"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="查看 GitHub 仓库"
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 16 16"
+            fill="currentColor"
+            aria-hidden="true"
+          >
+            <path
+              d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8"
+            />
+          </svg>
+          GitHub
+        </a>
+      </header>
+
+      <main class="workspace">
+        <!-- Step 1: Input -->
+        <section class="workspace-section" aria-label="输入 M3U8 地址">
+          <form id="parse-form" novalidate>
+            <div class="input-label-row">
+              <label class="field-label" for="m3u8-url">M3U8 播放列表链接</label>
+              <button
+                type="button"
+                id="sample-btn"
+                class="text-action-btn"
+                title="填入 Mux 官方公开测试流（Big Buck Bunny）"
+              >
+                填入公开测试流
+              </button>
+            </div>
+
+            <div class="url-input-row">
+              <div class="input-wrapper">
+                <input
+                  id="m3u8-url"
+                  name="url"
+                  type="url"
+                  class="text-input"
+                  placeholder="https://example.com/path/playlist.m3u8"
+                  autocomplete="off"
+                  spellcheck="false"
+                  required
+                />
+                <button
+                  type="button"
+                  id="clear-url-btn"
+                  class="clear-input-btn hidden"
+                  aria-label="清空链接"
+                  title="清空链接"
+                >
+                  &times;
+                </button>
+              </div>
+              <button type="submit" id="parse-btn" class="btn btn-primary">
+                解析链接
+              </button>
+            </div>
+
+            <div class="options-row">
+              <div class="option-field">
+                <label class="option-label" for="output-filename">导出文件名</label>
+                <input
+                  id="output-filename"
+                  type="text"
+                  class="compact-input"
+                  placeholder="video.mp4"
+                  spellcheck="false"
+                />
+              </div>
+
+              <div class="option-field">
+                <label class="option-label" for="concurrency-select">下载并发数</label>
+                <select id="concurrency-select" class="compact-select">
+                  <option value="2">2 并发（稳妥）</option>
+                  <option value="4">4 并发</option>
+                  <option value="6" selected>6 并发（推荐）</option>
+                  <option value="8">8 并发（高速）</option>
+                </select>
+              </div>
+            </div>
+          </form>
+
+          <div id="global-notice" class="notice-box hidden" role="alert"></div>
+        </section>
+
+        <!-- Step 2a: Master Playlist Variant Picker -->
+        <section
+          id="variants-section"
+          class="workspace-section hidden"
+          aria-label="选择清晰度"
+        >
+          <div class="section-header">
+            <h2 class="section-title">选择清晰度轨道</h2>
+            <span id="variants-count" class="section-meta"></span>
+          </div>
+          <div id="variant-list" class="variant-list"></div>
+          <div id="variant-warning" class="notice-box is-warning hidden"></div>
+        </section>
+
+        <!-- Step 2b: Media Playlist Summary & Start -->
+        <section
+          id="media-section"
+          class="workspace-section hidden"
+          aria-label="播放列表信息"
+        >
+          <div class="section-header">
+            <h2 class="section-title">媒体分片信息</h2>
+            <span id="media-format-badge" class="section-meta"></span>
+          </div>
+
+          <div class="summary-grid">
+            <div class="summary-cell">
+              <span class="summary-label">分片数量</span>
+              <span id="stat-segments" class="summary-value">-</span>
+            </div>
+            <div class="summary-cell">
+              <span class="summary-label">预计时长</span>
+              <span id="stat-duration" class="summary-value">-</span>
+            </div>
+            <div class="summary-cell">
+              <span class="summary-label">流类型</span>
+              <span id="stat-stream-type" class="summary-value">-</span>
+            </div>
+            <div class="summary-cell">
+              <span class="summary-label">封装方式</span>
+              <span id="stat-engine" class="summary-value">-</span>
+            </div>
+          </div>
+
+          <div id="media-warning" class="notice-box is-warning hidden"></div>
+
+          <div class="action-bar">
+            <div class="action-group">
+              <button type="button" id="download-btn" class="btn btn-primary">
+                下载并封装为 MP4
+              </button>
+              <button
+                type="button"
+                id="cancel-btn"
+                class="btn btn-danger hidden"
+              >
+                取消任务
+              </button>
+            </div>
+            <button
+              type="button"
+              id="fallback-ts-btn"
+              class="btn btn-secondary btn-compact hidden"
+            >
+              导出原始合并 TS 文件
+            </button>
+          </div>
+        </section>
+
+        <!-- Step 3: Progress & Logs -->
+        <section
+          id="progress-section"
+          class="workspace-section hidden"
+          aria-label="处理进度"
+        >
+          <div class="stage-indicator">
+            <span id="stage-text" class="stage-text">准备中...</span>
+            <span id="stage-percent" class="stage-percent">0%</span>
+          </div>
+          <div
+            class="progress-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+            id="progress-bar"
+          >
+            <div id="progress-fill" class="progress-fill"></div>
+          </div>
+
+          <div class="metrics-row">
+            <span class="metric-item">分片 <strong id="metric-segments">0 / 0</strong></span>
+            <span class="metric-item">已下载 <strong id="metric-bytes">0 MB</strong></span>
+            <span class="metric-item">速度 <strong id="metric-speed">-</strong></span>
+            <span class="metric-item">预计剩余 <strong id="metric-eta">-</strong></span>
+          </div>
+
+          <details id="log-details" class="log-details">
+            <summary class="log-summary">查看运行日志</summary>
+            <pre id="log-console" class="log-console"></pre>
+          </details>
+        </section>
+
+        <!-- Step 4: Result & Video Preview -->
+        <section
+          id="result-section"
+          class="workspace-section hidden"
+          aria-label="导出结果与预览"
+        >
+          <div class="result-banner">
+            <div>
+              <p class="result-title">MP4 封装完成</p>
+              <p id="result-meta" class="result-meta"></p>
+            </div>
+            <div class="action-group">
+              <button type="button" id="save-mp4-btn" class="btn btn-primary btn-compact">
+                保存 MP4 文件
+              </button>
+              <button type="button" id="reset-btn" class="btn btn-secondary btn-compact">
+                处理新链接
+              </button>
+            </div>
+          </div>
+
+          <div class="preview-frame">
+            <video
+              id="preview-video"
+              class="preview-video"
+              controls
+              playsinline
+              preload="metadata"
+            ></video>
+          </div>
+        </section>
+      </main>
+
+      <footer class="notes-footer" aria-label="使用说明">
+        <div class="note-item">
+          <h3>跨域要求（CORS）</h3>
+          <p>
+            纯静态页面直接从浏览器发起请求，目标 <code>.m3u8</code> 与分片服务器需返回允许跨域的响应头。
+          </p>
+        </div>
+        <div class="note-item">
+          <h3>支持格式</h3>
+          <p>
+            支持未加密、无 DRM 的标准 HLS 流：H.264 + AAC 的 <code>.ts</code> 流（经 <code>mux.js</code> 无损转封装）及 <code>fMP4/.m4s</code> 流。
+          </p>
+        </div>
+        <div class="note-item">
+          <h3>本地与隐私</h3>
+          <p>
+            所有分片下载与封装均在本地浏览器内存中完成，不经过任何第三方中转服务器；超大文件请注意浏览器内存占用。
+          </p>
+        </div>
+      </footer>
+    </div>
+
+    <script src="./vendor/mux-mp4.min.js"></script>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
