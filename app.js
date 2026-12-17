@@ -1,8 +1,8 @@
-import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.5.0';
-import { createStreamingTransmuxer } from './transmuxer.js?v=1.5.0';
-import { initCompressorUI } from './compress-ui.js?v=1.5.0';
+import { parseM3U8, suggestFilename } from './hls-parser.js?v=1.6.0';
+import { createStreamingTransmuxer } from './transmuxer.js?v=1.6.0';
+import { initCompressorUI } from './compress-ui.js?v=1.6.0';
 
-const APP_VERSION = 'v1.5.0';
+const APP_VERSION = 'v1.6.0';
 const SAMPLE_STREAM_URL = 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8';
 const MAX_SEGMENT_RETRIES = 3;
 const AUTO_PREVIEW_MAX_BYTES = 40 * 1024 * 1024; // 40 MB on desktop; always opt-in on iOS
@@ -385,7 +385,7 @@ function renderMediaSummary(mediaPlaylist) {
     warnings.push('该播放列表缺少 #EXT-X-ENDLIST（可能为直播流），仅会下载当前列表中的分片。');
   }
   if (mediaPlaylist.hasDiscontinuity) {
-    warnings.push('播放列表包含 #EXT-X-DISCONTINUITY 断点标记，部分播放器在断点处可能出现轻微时间轴跳变。');
+    warnings.push('播放列表包含 #EXT-X-DISCONTINUITY 断点标记，封装时会自动重置并对齐音画时间轴。');
   }
   if (isIOS() && (total > 150 || mediaPlaylist.totalDuration > 720)) {
     warnings.push(
@@ -629,7 +629,10 @@ async function handleDownloadAndTransmux() {
           readyMap.delete(nextTransmuxIdx);
 
           // Feed into mux.js immediately and drop reference right away
-          streamer.pushSegment(segData);
+          const segMeta = targetSegments[nextTransmuxIdx];
+          streamer.pushSegment(segData, {
+            discontinuity: Boolean(segMeta?.discontinuity),
+          });
           nextTransmuxIdx++;
           updateProgressMetrics();
           wakeWindowWaiters();
@@ -719,6 +722,18 @@ async function handleDownloadAndTransmux() {
     appendLog(
       `封装成功！模式：${modeLabel}，最终大小：${formatBytes(mp4Blob.size)}，总耗时 ${totalElapsed} 秒。`
     );
+
+    if (result.syncStats) {
+      const s = result.syncStats;
+      const syncParts = [];
+      if (s.videoAdjustments > 0) syncParts.push(`视频时间戳校准 ${s.videoAdjustments} 次`);
+      if (s.audioSilentFramesAdded > 0) syncParts.push(`音频补静音帧 ${s.audioSilentFramesAdded} 帧`);
+      if (s.audioOverlapFramesSkipped > 0) syncParts.push(`音频去重叠帧 ${s.audioOverlapFramesSkipped} 帧`);
+      if (s.discontinuities > 0) syncParts.push(`处理断点衔接 ${s.discontinuities} 处`);
+      if (syncParts.length > 0) {
+        appendLog(`音画同步校准：${syncParts.join('，')}。`);
+      }
+    }
 
     // Configure native <a download> link
     dom.saveMp4Link.href = state.mp4ObjectUrl;

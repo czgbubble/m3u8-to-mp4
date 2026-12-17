@@ -5,9 +5,13 @@
  * QuickTime, Safari, and desktop/mobile players, while keeping peak RAM minimal.
  */
 
-import { createStandardMp4Builder } from './mp4-standardizer.js?v=1.4.0';
+import { createStandardMp4Builder } from './mp4-standardizer.js?v=1.6.0';
 
 const DEFAULT_BLOB_BATCH_BYTES = 4 * 1024 * 1024;
+const TS_PACKET_SIZE = 188;
+const PTS_CLOCK = 90000;
+const PTS_MOD = 8589934592; // 2^33
+const HALF_PTS_MOD = PTS_MOD / 2;
 
 /**
  * Inspect initial bytes of a segment to detect ISO BMFF (fMP4/MP4) boxes.
@@ -55,17 +59,97 @@ function hasMoovBox(bytes) {
  * @returns {boolean}
  */
 export function isMpegTs(bytes) {
-  if (!bytes || bytes.byteLength < 188) return false;
-  if (bytes[0] === 0x47 && (bytes.byteLength < 189 || bytes[188] === 0x47)) {
+  if (!bytes || bytes.byteLength < TS_PACKET_SIZE) return false;
+  if (bytes[0] === 0x47 && (bytes.byteLength < TS_PACKET_SIZE + 1 || bytes[TS_PACKET_SIZE] === 0x47)) {
     return true;
   }
-  const scanLimit = Math.min(bytes.byteLength - 189, 1024);
+  const scanLimit = Math.min(bytes.byteLength - (TS_PACKET_SIZE + 1), 1024);
   for (let i = 0; i <= scanLimit; i++) {
-    if (bytes[i] === 0x47 && bytes[i + 188] === 0x47) {
+    if (bytes[i] === 0x47 && bytes[i + TS_PACKET_SIZE] === 0x47) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Peek the earliest PES PTS (in 90 kHz ticks) from an MPEG-TS segment without full demuxing.
+ * Prefers the first video PES (0xe0..0xef) within the opening packets, falling back to audio (0xc0..0xdf).
+ * Used to detect unmarked timestamp resets/jumps before feeding into mux.js.
+ * @param {Uint8Array} bytes
+ * @returns {number | null}
+ */
+export function peekFirstTsPts(bytes) {
+  if (!bytes || bytes.byteLength < TS_PACKET_SIZE) return null;
+
+  let start = 0;
+  if (bytes[0] !== 0x47) {
+    const scanLimit = Math.min(bytes.byteLength - (TS_PACKET_SIZE + 1), 1024);
+    let found = -1;
+    for (let i = 0; i <= scanLimit; i++) {
+      if (bytes[i] === 0x47 && bytes[i + TS_PACKET_SIZE] === 0x47) {
+        found = i;
+        break;
+      }
+    }
+    if (found < 0) return null;
+    start = found;
+  }
+
+  let fallbackAudioPts = null;
+  const maxPackets = 256;
+  let scanned = 0;
+
+  for (let off = start; off + TS_PACKET_SIZE <= bytes.byteLength && scanned < maxPackets; off += TS_PACKET_SIZE) {
+    scanned++;
+    if (bytes[off] !== 0x47) continue;
+
+    const pusi = (bytes[off + 1] & 0x40) !== 0;
+    if (!pusi) continue;
+
+    const afc = (bytes[off + 3] & 0x30) >>> 4;
+    if ((afc & 0x01) === 0) continue; // no payload
+
+    let payloadOff = off + 4;
+    if ((afc & 0x02) !== 0) {
+      const afLen = bytes[payloadOff];
+      payloadOff += 1 + afLen;
+    }
+
+    const pktEnd = off + TS_PACKET_SIZE;
+    if (payloadOff + 14 > pktEnd) continue;
+
+    // PES start code prefix 0x00 0x00 0x01
+    if (bytes[payloadOff] !== 0x00 || bytes[payloadOff + 1] !== 0x00 || bytes[payloadOff + 2] !== 0x01) {
+      continue;
+    }
+
+    const streamId = bytes[payloadOff + 3];
+    const isVideo = streamId >= 0xe0 && streamId <= 0xef;
+    const isAudio = streamId >= 0xc0 && streamId <= 0xdf;
+    if (!isVideo && !isAudio) continue;
+
+    // PTS_DTS_flags in byte +7: bit 7 set means PTS is present
+    const ptsDtsFlags = bytes[payloadOff + 7] & 0xc0;
+    if ((ptsDtsFlags & 0x80) === 0) continue;
+
+    const p = payloadOff + 9;
+    const pts =
+      (bytes[p] & 0x0e) * 536870912 + // (bits 32..30) * 2^30
+      bytes[p + 1] * 4194304 + // (bits 29..22) * 2^22
+      (bytes[p + 2] & 0xfe) * 16384 + // (bits 21..15) * 2^15
+      bytes[p + 3] * 128 + // (bits 14..7) * 2^7
+      ((bytes[p + 4] & 0xfe) >>> 1); // (bits 6..0)
+
+    if (isVideo) {
+      return pts;
+    }
+    if (fallbackAudioPts === null) {
+      fallbackAudioPts = pts;
+    }
+  }
+
+  return fallbackAudioPts;
 }
 
 /**
@@ -88,8 +172,9 @@ function resolveTransmuxerCtor(muxLib) {
 
 /**
  * Create a streaming incremental transmuxer that consumes one segment at a time,
- * converts it into standard non-fragmented MP4 (compatible with iOS Photos), and
- * periodically compacts payload chunks into Blobs to minimize JS heap pressure.
+ * converts it into standard non-fragmented MP4 (compatible with iOS Photos), preserves
+ * exact A/V sync via tfdt reconciliation + discontinuity resets, and periodically
+ * compacts payload chunks into Blobs to minimize JS heap pressure.
  */
 export function createStreamingTransmuxer({
   initMapData = null,
@@ -100,9 +185,13 @@ export function createStreamingTransmuxer({
   compactToBlobs = typeof Blob === 'function',
 } = {}) {
   let mode = null; // 'muxjs-standard-mp4' | 'fmp4-standard-mp4' | 'fmp4-passthrough'
+  let TransmuxerCtor = null;
   let transmuxer = null;
   let mp4Builder = null;
   let pendingInitMap = initMapData;
+  let lastLoggedTrackKey = '';
+  let prevSegPts = null;
+  let pendingPrependedVideoTicks = 0;
 
   // Fallback passthrough state (only used if raw fMP4 lacks a moov init box)
   let pendingChunks = [];
@@ -135,6 +224,53 @@ export function createStreamingTransmuxer({
     }
   }
 
+  function createMuxjsPipeline() {
+    pendingPrependedVideoTicks = 0;
+    // remux: false emits video and audio tracks independently so segments missing
+    // audio packets (despite PMT declaration) are never silently dropped;
+    // mp4Builder merges all emitted tracks into one standard MP4 cleanly.
+    const t = new TransmuxerCtor({
+      remux: false,
+      keepOriginalTimestamps: false,
+    });
+
+    t.on('trackinfo', (info) => {
+      if (info) {
+        trackInfo.hasVideo = Boolean(info.hasVideo);
+        trackInfo.hasAudio = Boolean(info.hasAudio);
+        const key = `${trackInfo.hasVideo}-${trackInfo.hasAudio}`;
+        if (onLog && key !== lastLoggedTrackKey) {
+          lastLoggedTrackKey = key;
+          const tracks = [];
+          if (trackInfo.hasVideo) tracks.push('视频(H.264)');
+          if (trackInfo.hasAudio) tracks.push('音频(AAC)');
+          onLog(`识别到媒体轨道：${tracks.join(' + ') || '未知'}`);
+        }
+      }
+    });
+
+    t.on('videoSegmentTimingInfo', (info) => {
+      pendingPrependedVideoTicks = info?.prependedContentDuration || 0;
+    });
+
+    t.on('data', (segment) => {
+      if (!mp4Builder) return;
+      if (segment.initSegment && segment.initSegment.byteLength > 0) {
+        mp4Builder.feedInitSegment(segment.initSegment);
+      }
+      if (segment.data && segment.data.byteLength > 0) {
+        const isVideo = segment.type === 'video' || segment.type === 'combined';
+        const prependedVideoTicks = isVideo ? pendingPrependedVideoTicks : 0;
+        if (isVideo) {
+          pendingPrependedVideoTicks = 0;
+        }
+        mp4Builder.feedFragment(segment.data, { prependedVideoTicks });
+      }
+    });
+
+    return t;
+  }
+
   function initMode(firstSegment) {
     const looksLikeFmp4 =
       Boolean(pendingInitMap) ||
@@ -147,7 +283,7 @@ export function createStreamingTransmuxer({
 
       if (hasMoovBox(pendingInitMap) || hasMoovBox(firstSegment)) {
         mode = 'fmp4-standard-mp4';
-        if (onLog) onLog('检测到 fMP4 分片流，启用流式转标准 MP4（兼容 iOS 相册）...');
+        if (onLog) onLog('检测到 fMP4 分片流，启用流式转标准 MP4（含音画同步校准）...');
         mp4Builder = createStandardMp4Builder({ blobBatchBytes, compactToBlobs });
         if (pendingInitMap && pendingInitMap.byteLength > 0) {
           mp4Builder.feedInitSegment(pendingInitMap);
@@ -166,47 +302,15 @@ export function createStreamingTransmuxer({
     }
 
     mode = 'muxjs-standard-mp4';
-    const Transmuxer = resolveTransmuxerCtor(muxLib);
-    if (onLog) onLog('启用 mux.js 边下边封装 → 标准 MP4 模式（兼容 iOS 相册）...');
+    TransmuxerCtor = resolveTransmuxerCtor(muxLib);
+    if (onLog) onLog('启用 mux.js 边下边封装 → 标准 MP4 模式（含音画同步校准）...');
 
     mp4Builder = createStandardMp4Builder({ blobBatchBytes, compactToBlobs });
-    // remux: false emits video and audio tracks independently so segments missing
-    // audio packets (despite PMT declaration) are never silently dropped;
-    // mp4Builder merges all emitted tracks into one standard MP4 cleanly.
-    transmuxer = new Transmuxer({
-      remux: false,
-      keepOriginalTimestamps: false,
-    });
-
-    let lastLoggedTrackKey = '';
-    transmuxer.on('trackinfo', (info) => {
-      if (info) {
-        trackInfo.hasVideo = Boolean(info.hasVideo);
-        trackInfo.hasAudio = Boolean(info.hasAudio);
-        const key = `${trackInfo.hasVideo}-${trackInfo.hasAudio}`;
-        if (onLog && key !== lastLoggedTrackKey) {
-          lastLoggedTrackKey = key;
-          const tracks = [];
-          if (trackInfo.hasVideo) tracks.push('视频(H.264)');
-          if (trackInfo.hasAudio) tracks.push('音频(AAC)');
-          onLog(`识别到媒体轨道：${tracks.join(' + ') || '未知'}`);
-        }
-      }
-    });
-
-    transmuxer.on('data', (segment) => {
-      if (!mp4Builder) return;
-      if (segment.initSegment && segment.initSegment.byteLength > 0) {
-        mp4Builder.feedInitSegment(segment.initSegment);
-      }
-      if (segment.data && segment.data.byteLength > 0) {
-        mp4Builder.feedFragment(segment.data);
-      }
-    });
+    transmuxer = createMuxjsPipeline();
   }
 
   return {
-    pushSegment(segment) {
+    pushSegment(segment, { discontinuity = false } = {}) {
       if (disposed) {
         throw new Error('Transmuxer 已被释放。');
       }
@@ -219,8 +323,41 @@ export function createStreamingTransmuxer({
       if (mode === 'fmp4-passthrough') {
         appendPassthroughChunk(segment);
       } else if (mode === 'fmp4-standard-mp4') {
+        if (discontinuity && mp4Builder.hasSamples()) {
+          mp4Builder.beginDiscontinuity();
+          if (onLog) onLog('检测到 #EXT-X-DISCONTINUITY 断点，已自动衔接时间轴以保持音画同步。');
+        }
         mp4Builder.feedFragment(segment);
       } else {
+        const segPts = peekFirstTsPts(segment);
+        let unmarkedJump = false;
+
+        if (!discontinuity && prevSegPts !== null && segPts !== null) {
+          let delta = segPts - prevSegPts;
+          if (delta < -HALF_PTS_MOD) delta += PTS_MOD;
+          else if (delta > HALF_PTS_MOD) delta -= PTS_MOD;
+
+          // Backward jump > 2s (excluding 33-bit wrap) or forward jump > 60s indicates an unmarked discontinuity
+          if (delta < -2 * PTS_CLOCK || delta > 60 * PTS_CLOCK) {
+            unmarkedJump = true;
+          }
+        }
+
+        if ((discontinuity || unmarkedJump) && mp4Builder.hasSamples()) {
+          mp4Builder.beginDiscontinuity();
+          transmuxer = createMuxjsPipeline();
+          if (onLog) {
+            const reason = discontinuity
+              ? '#EXT-X-DISCONTINUITY 断点'
+              : '分片时间戳跳变（未标记断点）';
+            onLog(`检测到 ${reason}，已重置封装时间轴以保持音画同步。`);
+          }
+        }
+
+        if (segPts !== null) {
+          prevSegPts = segPts;
+        }
+
         transmuxer.push(segment);
         transmuxer.flush();
       }
@@ -253,6 +390,7 @@ export function createStreamingTransmuxer({
           totalBytes: res.totalBytes,
           mode,
           trackInfo,
+          syncStats: res.syncStats,
         };
       }
 
@@ -278,6 +416,7 @@ export function createStreamingTransmuxer({
         totalBytes,
         mode,
         trackInfo,
+        syncStats: null,
       };
     },
 

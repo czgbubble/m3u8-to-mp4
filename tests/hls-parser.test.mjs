@@ -12,6 +12,7 @@ import {
   createStreamingTransmuxer,
   isIsoBmff,
   isMpegTs,
+  peekFirstTsPts,
   transmuxToMp4Parts,
 } from '../transmuxer.js';
 import { createStandardMp4Builder } from '../mp4-standardizer.js';
@@ -457,3 +458,365 @@ test('extractVideoDescription reads exact raw hvcC bytes directly from File with
   assert.equal(desc.byteLength, payload.byteLength);
   assert.deepEqual(desc, payload);
 });
+
+// ---- Helper to build synthetic fMP4 init + moof/mdat fragments for A/V sync tests ----
+function makeTestBox(type, ...payloads) {
+  const size = 8 + payloads.reduce((a, p) => a + p.byteLength, 0);
+  const out = new Uint8Array(size);
+  new DataView(out.buffer).setUint32(0, size, false);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let off = 8;
+  for (const p of payloads) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+function makeTestInitMoov({ videoTrackId = 1, audioTrackId = 2, videoTimescale = 90000, audioTimescale = 48000 } = {}) {
+  const buildTrak = (trackId, handlerType, timescale) => {
+    const tkhd = new Uint8Array(84);
+    new DataView(tkhd.buffer).setUint32(12, trackId, false);
+    const mdhd = new Uint8Array(24);
+    new DataView(mdhd.buffer).setUint32(12, timescale, false);
+    new DataView(mdhd.buffer).setUint16(20, 0x55c4, false);
+    const hdlr = new Uint8Array(25);
+    for (let i = 0; i < 4; i++) hdlr[8 + i] = handlerType.charCodeAt(i);
+
+    let entry;
+    if (handlerType === 'vide') {
+      const avcC = makeTestBox('avcC', new Uint8Array([0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x64, 0x01, 0x00, 0x02, 0x68, 0xee]));
+      const avc1Fixed = new Uint8Array(78);
+      avc1Fixed[7] = 1;
+      entry = makeTestBox('avc1', avc1Fixed, avcC);
+    } else {
+      const mp4aFixed = new Uint8Array(28);
+      mp4aFixed[7] = 1;
+      mp4aFixed[17] = 2; // stereo channelCount = 2
+      mp4aFixed[19] = 16;
+      new DataView(mp4aFixed.buffer).setUint32(24, audioTimescale << 16, false);
+      entry = makeTestBox('mp4a', mp4aFixed);
+    }
+    const stsd = makeTestBox('stsd', new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), entry);
+    return makeTestBox(
+      'trak',
+      makeTestBox('tkhd', tkhd),
+      makeTestBox('mdia', makeTestBox('mdhd', mdhd), makeTestBox('hdlr', hdlr), makeTestBox('minf', makeTestBox('stbl', stsd)))
+    );
+  };
+
+  const traks = [];
+  if (videoTrackId) traks.push(buildTrak(videoTrackId, 'vide', videoTimescale));
+  if (audioTrackId) traks.push(buildTrak(audioTrackId, 'soun', audioTimescale));
+  return makeTestBox('moov', ...traks);
+}
+
+function makeTestFragment({ trackId, tfdt, samples }) {
+  const tfhdBody = new Uint8Array(8);
+  new DataView(tfhdBody.buffer).setUint32(4, trackId, false);
+  const tfhd = makeTestBox('tfhd', tfhdBody);
+
+  const tfdtBody = new Uint8Array(12);
+  tfdtBody[0] = 1; // version 1 (64-bit)
+  const tfdtView = new DataView(tfdtBody.buffer);
+  tfdtView.setUint32(4, Math.floor(tfdt / 0x100000000) >>> 0, false);
+  tfdtView.setUint32(8, tfdt >>> 0, false);
+  const tfdtBox = makeTestBox('tfdt', tfdtBody);
+
+  // trun flags: data_offset + duration + size + flags + cto = 0x000f01
+  const trunBody = new Uint8Array(12 + samples.length * 16);
+  const tv = new DataView(trunBody.buffer);
+  tv.setUint32(0, 0x00000f01, false);
+  tv.setUint32(4, samples.length, false);
+  let totalPayload = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const base = 12 + i * 16;
+    tv.setUint32(base, s.duration, false);
+    tv.setUint32(base + 4, s.data.byteLength, false);
+    tv.setUint32(base + 8, s.sync ? 0x02000000 : 0x01010000, false);
+    tv.setInt32(base + 12, s.cto || 0, false);
+    totalPayload += s.data.byteLength;
+  }
+
+  const mfhd = makeTestBox('mfhd', new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]));
+  const trafMeasure = makeTestBox('traf', tfhd, tfdtBox, makeTestBox('trun', trunBody));
+  const moofSize = 8 + mfhd.byteLength + trafMeasure.byteLength;
+  tv.setInt32(8, moofSize + 8, false);
+
+  const moof = makeTestBox('moof', mfhd, makeTestBox('traf', tfhd, tfdtBox, makeTestBox('trun', trunBody)));
+  const payload = new Uint8Array(totalPayload);
+  let off = 0;
+  for (const s of samples) {
+    payload.set(s.data, off);
+    off += s.data.byteLength;
+  }
+  const mdat = makeTestBox('mdat', payload);
+  const out = new Uint8Array(moof.byteLength + mdat.byteLength);
+  out.set(moof, 0);
+  out.set(mdat, moof.byteLength);
+  return out;
+}
+
+function readTrackMdhdDurations(mp4Bytes) {
+  const view = new DataView(mp4Bytes.buffer, mp4Bytes.byteOffset, mp4Bytes.byteLength);
+  const iter = (start, end) => {
+    const res = [];
+    let pos = start;
+    while (pos + 8 <= end) {
+      const sz = view.getUint32(pos, false);
+      const type = String.fromCharCode(mp4Bytes[pos + 4], mp4Bytes[pos + 5], mp4Bytes[pos + 6], mp4Bytes[pos + 7]);
+      if (sz < 8 || pos + sz > end) break;
+      res.push({ type, start: pos, end: pos + sz, dataStart: pos + 8 });
+      pos += sz;
+    }
+    return res;
+  };
+  const moov = iter(0, mp4Bytes.byteLength).find((b) => b.type === 'moov');
+  const traks = iter(moov.dataStart, moov.end).filter((b) => b.type === 'trak');
+  const out = {};
+  for (const trak of traks) {
+    const children = iter(trak.dataStart, trak.end);
+    const hasEdts = children.some((b) => b.type === 'edts');
+    const mdia = children.find((b) => b.type === 'mdia');
+    const mKids = iter(mdia.dataStart, mdia.end);
+    const mdhd = mKids.find((b) => b.type === 'mdhd');
+    const hdlr = mKids.find((b) => b.type === 'hdlr');
+    const handler = String.fromCharCode(
+      mp4Bytes[hdlr.dataStart + 8],
+      mp4Bytes[hdlr.dataStart + 9],
+      mp4Bytes[hdlr.dataStart + 10],
+      mp4Bytes[hdlr.dataStart + 11]
+    );
+    const ver = mp4Bytes[mdhd.dataStart];
+    const timescale = ver === 1 ? view.getUint32(mdhd.dataStart + 20, false) : view.getUint32(mdhd.dataStart + 12, false);
+    const duration =
+      ver === 1
+        ? view.getUint32(mdhd.dataStart + 24, false) * 0x100000000 + view.getUint32(mdhd.dataStart + 28, false)
+        : view.getUint32(mdhd.dataStart + 16, false);
+    out[handler] = { timescale, duration, durationSec: duration / timescale, hasEdts };
+  }
+  return out;
+}
+
+function concatParts(parts, totalBytes) {
+  const full = new Uint8Array(totalBytes);
+  let off = 0;
+  for (const p of parts) {
+    full.set(p, off);
+    off += p.byteLength;
+  }
+  return full;
+}
+
+test('peekFirstTsPts decodes 33-bit PES PTS from MPEG-TS packets and prefers video over audio', () => {
+  const buildTsPacket = (streamId, pts, withAdaptation = false) => {
+    const pkt = new Uint8Array(188);
+    pkt[0] = 0x47;
+    pkt[1] = 0x41; // PUSI = 1, PID high = 1
+    pkt[2] = 0x00;
+    let off = 4;
+    if (withAdaptation) {
+      pkt[3] = 0x30; // adaptation + payload
+      pkt[4] = 5; // adaptation length = 5 bytes
+      off = 10;
+    } else {
+      pkt[3] = 0x10; // payload only
+    }
+    pkt[off] = 0x00;
+    pkt[off + 1] = 0x00;
+    pkt[off + 2] = 0x01;
+    pkt[off + 3] = streamId;
+    pkt[off + 7] = 0x80; // PTS present
+    pkt[off + 8] = 5;
+    const hi3 = Math.floor(pts / 1073741824) & 0x07;
+    const p29_22 = Math.floor(pts / 4194304) & 0xff;
+    const p21_15 = Math.floor(pts / 32768) & 0x7f;
+    const p14_7 = Math.floor(pts / 128) & 0xff;
+    const p6_0 = pts & 0x7f;
+    pkt[off + 9] = 0x21 | (hi3 << 1);
+    pkt[off + 10] = p29_22;
+    pkt[off + 11] = 0x01 | (p21_15 << 1);
+    pkt[off + 12] = p14_7;
+    pkt[off + 13] = 0x01 | (p6_0 << 1);
+    return pkt;
+  };
+
+  const audioPkt = buildTsPacket(0xc0, 90000, false);
+  const videoPts = 5_000_000_123; // > 2^32 to test 33-bit precision
+  const videoPkt = buildTsPacket(0xe0, videoPts, true);
+  const combined = new Uint8Array(376);
+  combined.set(audioPkt, 0);
+  combined.set(videoPkt, 188);
+
+  assert.equal(peekFirstTsPts(combined), videoPts);
+  assert.equal(peekFirstTsPts(audioPkt), 90000);
+});
+
+test('createStandardMp4Builder reconciles video tfdt drift and audio gaps/overlaps accurately', () => {
+  const builder = createStandardMp4Builder({ compactToBlobs: false });
+  builder.feedInitSegment(makeTestInitMoov({ videoTrackId: 1, audioTrackId: 2 }));
+
+  const vFrame = new Uint8Array([0, 0, 0, 2, 0x65, 0x88]);
+  const aFrame = new Uint8Array([0x21, 0x10, 0x04, 0x60]);
+
+  // Video seg 1: 2 frames of 3000 ticks (ends at 6000), seg 2 starts at tfdt=9000 (+3000 gap!)
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 1,
+      tfdt: 0,
+      samples: [
+        { duration: 3000, data: vFrame, sync: true },
+        { duration: 3000, data: vFrame, sync: false },
+      ],
+    })
+  );
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 1,
+      tfdt: 9000,
+      samples: [
+        { duration: 3000, data: vFrame, sync: true },
+        { duration: 3000, data: vFrame, sync: false },
+      ],
+    })
+  );
+
+  // Audio seg 1: 2 frames of 1024 ticks (ends at 2048)
+  // Audio seg 2: starts at tfdt=5120 (+3072 = 3 missing silent AAC frames!)
+  // Audio seg 3: starts at tfdt=6144 while seg 2 ended at 7168 (-1024 = 1 overlapping AAC frame!)
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 2,
+      tfdt: 0,
+      samples: [
+        { duration: 1024, data: aFrame, sync: true },
+        { duration: 1024, data: aFrame, sync: true },
+      ],
+    })
+  );
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 2,
+      tfdt: 5120,
+      samples: [
+        { duration: 1024, data: aFrame, sync: true },
+        { duration: 1024, data: aFrame, sync: true },
+      ],
+    })
+  );
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 2,
+      tfdt: 6144,
+      samples: [
+        { duration: 1024, data: aFrame, sync: true },
+        { duration: 1024, data: aFrame, sync: true },
+      ],
+    })
+  );
+
+  const res = builder.finish();
+  assert.equal(res.syncStats.videoAdjustments, 1);
+  assert.equal(res.syncStats.audioSilentFramesAdded, 3);
+  assert.equal(res.syncStats.audioOverlapFramesSkipped, 1);
+
+  const mp4 = concatParts(res.parts, res.totalBytes);
+  const meta = readTrackMdhdDurations(mp4);
+  // Video should end at 9000 + 6000 = 15000 ticks
+  assert.equal(meta.vide.duration, 15000);
+  // Audio: 2048 + 3072 (3 silent) + 2048 + 1024 (1 kept, 1 overlap skipped) = 8192 ticks
+  assert.equal(meta.soun.duration, 8192);
+});
+
+test('createStandardMp4Builder stitches discontinuity epochs with new trackIds and emits edts for initial offset', () => {
+  const builder = createStandardMp4Builder({ compactToBlobs: false });
+  builder.feedInitSegment(makeTestInitMoov({ videoTrackId: 10, audioTrackId: 20 }));
+
+  const vFrame = new Uint8Array([0, 0, 0, 2, 0x65, 0x88]);
+  const aFrame = new Uint8Array([0x21, 0x10, 0x04, 0x60]);
+
+  // Epoch 1: video starts at 0s (dur 1.0s), audio starts at 0.2s (9600 ticks, dur 0.8s -> ends at 1.0s)
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 10,
+      tfdt: 0,
+      samples: [{ duration: 90000, data: vFrame, sync: true }],
+    })
+  );
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 20,
+      tfdt: 9600,
+      samples: Array.from({ length: 37 }, () => ({ duration: 1024, data: aFrame, sync: true })),
+    })
+  );
+
+  // Discontinuity! New muxer resets tfdt to 0 and uses different trackIds (101 & 102)
+  builder.beginDiscontinuity();
+  builder.feedInitSegment(makeTestInitMoov({ videoTrackId: 101, audioTrackId: 102 }));
+
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 101,
+      tfdt: 0,
+      samples: [{ duration: 90000, data: vFrame, sync: true }],
+    })
+  );
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 102,
+      tfdt: 0,
+      samples: Array.from({ length: 47 }, () => ({ duration: 1024, data: aFrame, sync: true })),
+    })
+  );
+
+  const res = builder.finish();
+  assert.equal(res.syncStats.discontinuities, 1);
+
+  const mp4 = concatParts(res.parts, res.totalBytes);
+  const meta = readTrackMdhdDurations(mp4);
+  // Video total = 2.0s; audio starts at 0.2s (so hasEdts = true) and ends right near 2.0s
+  assert.equal(meta.vide.hasEdts, false);
+  assert.equal(meta.soun.hasEdts, true);
+  assert.ok(Math.abs(meta.vide.durationSec - 2.0) < 0.01);
+  assert.ok(Math.abs((0.2 + meta.soun.durationSec) - 2.0) < 0.03);
+});
+
+test('createStandardMp4Builder strips mux.js GOP-fusion duplicate leading video frames', () => {
+  const builder = createStandardMp4Builder({ compactToBlobs: false });
+  builder.feedInitSegment(makeTestInitMoov({ videoTrackId: 1, audioTrackId: null }));
+
+  const vFrame = new Uint8Array([0, 0, 0, 2, 0x65, 0x88]);
+  // Seg 1: 2 frames (0..6000)
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 1,
+      tfdt: 0,
+      samples: [
+        { duration: 3000, data: vFrame, sync: true },
+        { duration: 3000, data: vFrame, sync: false },
+      ],
+    })
+  );
+  // Seg 2: mux.js prepended the 2 frames (6000 ticks) before 2 new frames (6000..12000)
+  builder.feedFragment(
+    makeTestFragment({
+      trackId: 1,
+      tfdt: 0,
+      samples: [
+        { duration: 3000, data: vFrame, sync: true },
+        { duration: 3000, data: vFrame, sync: false },
+        { duration: 3000, data: vFrame, sync: false },
+        { duration: 3000, data: vFrame, sync: false },
+      ],
+    }),
+    { prependedVideoTicks: 6000 }
+  );
+
+  const res = builder.finish();
+  const mp4 = concatParts(res.parts, res.totalBytes);
+  const meta = readTrackMdhdDurations(mp4);
+  assert.equal(meta.vide.duration, 12000);
+});
+

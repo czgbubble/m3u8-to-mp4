@@ -1,15 +1,25 @@
 /**
- * Pure JavaScript streaming fMP4 -> Standard Non-Fragmented MP4 (faststart) converter.
+ * Pure JavaScript streaming fMP4 -> Standard Non-Fragmented MP4 (faststart) converter
+ * with full tfdt-based A/V synchronization and HLS discontinuity support.
  *
  * Converts fragmented MP4 (ftyp + moov[mvex] + moof/mdat...) emitted by mux.js or
- * fMP4 HLS streams into a standard single-mdat MP4 (ftyp + moov[stbl] + mdat) with
- * complete stts/stss/ctts/stsc/stsz/stco tables and valid durations so iOS Photos
- * ("Save Video"), QuickTime, Safari, and all desktop/mobile players accept it natively.
+ * fMP4 HLS streams into a standard single-mdat MP4 (ftyp + moov[stbl] + mdat) with:
+ *  - Complete stts/stss/ctts/stsc/stsz/stco tables and valid durations (iOS Photos compatible)
+ *  - Per-fragment tfdt (baseMediaDecodeTime) reconciliation so video & audio never drift
+ *    out of sync across hundreds of HLS segments
+ *  - Silent AAC-LC frame insertion on audio gaps & overlap trimming on duplicate audio frames
+ *  - ISO edts/elst edit list when initial audio/video start times differ
+ *  - Seamless timeline stitching across #EXT-X-DISCONTINUITY boundaries
  */
 
 const DEFAULT_BLOB_BATCH_BYTES = 4 * 1024 * 1024;
 const MOVIE_TIMESCALE = 1000;
 const UINT32_MAX = 0xffffffff;
+const MAX_SILENT_AAC_FRAMES_PER_GAP = 500; // ~11s safety cap per gap
+
+// ISO/IEC 14496-3 minimal valid silent AAC-LC raw frames (max_sfb = 0, sample-rate agnostic)
+const SILENT_AAC_MONO = new Uint8Array([0x00, 0x00, 0x00, 0x07]);
+const SILENT_AAC_STEREO = new Uint8Array([0x21, 0x00, 0x00, 0x00, 0x00, 0x1c]);
 
 function readFourCC(bytes, offset) {
   return String.fromCharCode(
@@ -136,7 +146,6 @@ function sanitizeStsdBox(rawStsd) {
       if (childStart < entry.end) {
         const avcC = findBox(stsd, childStart, entry.end, 'avcC');
         if (avcC && avcC.dataStart + 6 <= avcC.end) {
-          // ISO/IEC 14496-15: reserved(3 bits = '111') + numOfSequenceParameterSets(5 bits)
           stsd[avcC.dataStart + 4] = 0xfc | (stsd[avcC.dataStart + 4] & 0x03);
           stsd[avcC.dataStart + 5] = 0xe0 | (stsd[avcC.dataStart + 5] & 0x1f);
         }
@@ -146,14 +155,36 @@ function sanitizeStsdBox(rawStsd) {
   return stsd;
 }
 
+/**
+ * Inspect stsd box for audio codec type ('mp4a' = AAC) and channel count.
+ */
+function inspectAudioStsd(stsdBytes) {
+  let isAac = false;
+  let channelCount = 2;
+  if (!stsdBytes || stsdBytes.byteLength < 24) return { isAac, channelCount };
+
+  const view = new DataView(stsdBytes.buffer, stsdBytes.byteOffset, stsdBytes.byteLength);
+  const entries = iterBoxes(stsdBytes, 16, stsdBytes.byteLength);
+  for (const entry of entries) {
+    if (entry.type === 'mp4a') {
+      isAac = true;
+      if (entry.start + 26 <= entry.end) {
+        const ch = view.getUint16(entry.start + 24, false);
+        if (ch >= 1 && ch <= 8) channelCount = ch;
+      }
+      break;
+    }
+  }
+  return { isAac, channelCount };
+}
+
 function buildFtypBox() {
   const payload = new Uint8Array(24);
   const writeStr = (off, s) => {
     for (let i = 0; i < 4; i++) payload[off + i] = s.charCodeAt(i);
   };
   writeStr(0, 'isom');
-  // minor_version = 512 (0x00000200), standard FFmpeg/ISOBMFF MP4
-  payload[6] = 0x02;
+  payload[6] = 0x02; // minor_version = 512
   writeStr(8, 'isom');
   writeStr(12, 'iso2');
   writeStr(16, 'avc1');
@@ -166,17 +197,15 @@ function buildMvhdBox(movieDurationMs, nextTrackId) {
   if (!useV1) {
     const payload = new Uint8Array(96);
     const view = new DataView(payload.buffer);
-    view.setUint32(0, 0, false); // creation_time
-    view.setUint32(4, 0, false); // modification_time
+    view.setUint32(0, 0, false);
+    view.setUint32(4, 0, false);
     view.setUint32(8, MOVIE_TIMESCALE, false);
     view.setUint32(12, Math.max(0, Math.round(movieDurationMs)) >>> 0, false);
-    view.setUint32(16, 0x00010000, false); // rate 1.0
-    view.setUint16(20, 0x0100, false); // volume 1.0
-    // unity matrix at offset 32..67
+    view.setUint32(16, 0x00010000, false);
+    view.setUint16(20, 0x0100, false);
     view.setUint32(32, 0x00010000, false);
     view.setUint32(48, 0x00010000, false);
     view.setUint32(64, 0x40000000, false);
-    // next_track_ID at offset 92..95
     view.setUint32(92, nextTrackId >>> 0, false);
     return makeFullBox('mvhd', 0, 0, payload);
   }
@@ -196,25 +225,24 @@ function buildMvhdBox(movieDurationMs, nextTrackId) {
   return makeFullBox('mvhd', 1, 0, payload);
 }
 
-function buildTkhdBox(track, movieDurationMs) {
+function buildTkhdBox(track, trackMovieDurationMs) {
   const isAudio = track.handlerType === 'soun';
-  const useV1 = movieDurationMs > UINT32_MAX;
+  const useV1 = trackMovieDurationMs > UINT32_MAX;
   const flags = 0x000003; // Track_enabled | Track_in_movie
 
   if (!useV1) {
     const payload = new Uint8Array(80);
     const view = new DataView(payload.buffer);
-    view.setUint32(0, 0, false); // creation_time
-    view.setUint32(4, 0, false); // modification_time
+    view.setUint32(0, 0, false);
+    view.setUint32(4, 0, false);
     view.setUint32(8, track.trackId >>> 0, false);
-    view.setUint32(12, 0, false); // reserved
-    view.setUint32(16, Math.max(0, Math.round(movieDurationMs)) >>> 0, false);
-    // reserved 8 bytes [20..27]
-    view.setUint16(28, 0, false); // layer
-    view.setUint16(30, isAudio ? 1 : 0, false); // alternate_group
-    view.setUint16(32, isAudio ? 0x0100 : 0x0000, false); // volume
-    view.setUint16(34, 0, false); // reserved
-    payload.set(track.matrix, 36); // 36 bytes [36..71]
+    view.setUint32(12, 0, false);
+    view.setUint32(16, Math.max(0, Math.round(trackMovieDurationMs)) >>> 0, false);
+    view.setUint16(28, 0, false);
+    view.setUint16(30, isAudio ? 1 : 0, false);
+    view.setUint16(32, isAudio ? 0x0100 : 0x0000, false);
+    view.setUint16(34, 0, false);
+    payload.set(track.matrix, 36);
     view.setUint32(72, isAudio ? 0 : track.widthFixed >>> 0, false);
     view.setUint32(76, isAudio ? 0 : track.heightFixed >>> 0, false);
     return makeFullBox('tkhd', 0, flags, payload);
@@ -226,7 +254,7 @@ function buildTkhdBox(track, movieDurationMs) {
   writeUint64(view, 8, 0);
   view.setUint32(16, track.trackId >>> 0, false);
   view.setUint32(20, 0, false);
-  writeUint64(view, 24, Math.max(0, Math.round(movieDurationMs)));
+  writeUint64(view, 24, Math.max(0, Math.round(trackMovieDurationMs)));
   view.setUint16(40, 0, false);
   view.setUint16(42, isAudio ? 1 : 0, false);
   view.setUint16(44, isAudio ? 0x0100 : 0x0000, false);
@@ -237,13 +265,39 @@ function buildTkhdBox(track, movieDurationMs) {
   return makeFullBox('tkhd', 1, flags, payload);
 }
 
+/**
+ * Build an edts -> elst box to represent a leading empty delay when one track starts
+ * slightly after another track (preserving initial A/V sync in QuickTime / iOS / VLC).
+ */
+function buildEdtsBox(delayMs, mediaDurationMs) {
+  const safeDelay = Math.max(0, Math.round(delayMs));
+  const safeMedia = Math.max(1, Math.round(mediaDurationMs));
+  const payload = new Uint8Array(4 + 2 * 12);
+  const view = new DataView(payload.buffer);
+  view.setUint32(0, 2, false); // entry_count = 2
+
+  // Entry 1: empty edit (delay)
+  view.setUint32(4, safeDelay >>> 0, false); // segment_duration
+  view.setInt32(8, -1, false); // media_time = -1 (empty)
+  view.setUint16(12, 1, false); // media_rate_integer = 1
+  view.setUint16(14, 0, false); // media_rate_fraction = 0
+
+  // Entry 2: normal playback from media_time = 0
+  view.setUint32(16, safeMedia >>> 0, false);
+  view.setInt32(20, 0, false);
+  view.setUint16(24, 1, false);
+  view.setUint16(26, 0, false);
+
+  return makeBox('edts', makeFullBox('elst', 0, 0, payload));
+}
+
 function buildMdhdBox(track) {
   const useV1 = track.totalDuration > UINT32_MAX;
   if (!useV1) {
     const payload = new Uint8Array(20);
     const view = new DataView(payload.buffer);
-    view.setUint32(0, 0, false); // creation_time
-    view.setUint32(4, 0, false); // modification_time
+    view.setUint32(0, 0, false);
+    view.setUint32(4, 0, false);
     view.setUint32(8, track.timescale >>> 0, false);
     view.setUint32(12, Math.max(0, Math.round(track.totalDuration)) >>> 0, false);
     view.setUint16(16, track.language & 0xffff, false);
@@ -325,7 +379,7 @@ function buildStscBox(chunkSampleCounts) {
   for (let i = 0; i < entries.length; i++) {
     view.setUint32(off, entries[i].firstChunk >>> 0, false);
     view.setUint32(off + 4, entries[i].samplesPerChunk >>> 0, false);
-    view.setUint32(off + 8, 1, false); // sample_description_index
+    view.setUint32(off + 8, 1, false);
     off += 12;
   }
   return makeFullBox('stsc', 0, 0, payload);
@@ -335,7 +389,7 @@ function buildStszBox(sampleSizes) {
   const count = sampleSizes.length;
   const payload = new Uint8Array(8 + count * 4);
   const view = new DataView(payload.buffer);
-  view.setUint32(0, 0, false); // variable sample size
+  view.setUint32(0, 0, false);
   view.setUint32(4, count >>> 0, false);
   let off = 8;
   for (let i = 0; i < count; i++) {
@@ -395,23 +449,31 @@ function buildDefaultMediaHeader(handlerType) {
 }
 
 /**
- * Create a streaming fMP4 -> Standard MP4 (faststart) builder.
- * Feed the init segment once via `feedInitSegment()`, then feed each fMP4 media
- * fragment (`moof` + `mdat`) via `feedFragment()`, and finally call `finish()`.
+ * Create a streaming fMP4 -> Standard MP4 (faststart) builder with full tfdt A/V sync.
  */
 export function createStandardMp4Builder({
   blobBatchBytes = DEFAULT_BLOB_BATCH_BYTES,
   compactToBlobs = typeof Blob === 'function',
 } = {}) {
   const tracks = new Map(); // trackId -> track state
+  const tracksByHandler = new Map(); // 'vide' | 'soun' -> canonical track state (survives discontinuity trackId changes)
   const trexDefaults = new Map(); // trackId -> { duration, size, flags }
 
-  let initParsed = false;
+  let epochBaseSec = 0;
+  let epochGeneration = 0;
+
   let mdatPayloadSize = 0;
   let pendingMdatChunks = [];
   let pendingMdatBytes = 0;
   let mdatParts = [];
   let disposed = false;
+
+  const syncStats = {
+    videoAdjustments: 0,
+    audioSilentFramesAdded: 0,
+    audioOverlapFramesSkipped: 0,
+    discontinuities: 0,
+  };
 
   function flushMdatChunks(force = false) {
     if (!compactToBlobs || pendingMdatChunks.length === 0) return;
@@ -435,6 +497,32 @@ export function createStandardMp4Builder({
     }
   }
 
+  function getMaxTimelineSec() {
+    let maxSec = epochBaseSec;
+    for (const track of tracksByHandler.values()) {
+      if (track.sampleCount === 0) continue;
+      const startSec = track.firstStartSec ?? 0;
+      const endSec = startSec + track.totalDuration / track.timescale;
+      if (endSec > maxSec) maxSec = endSec;
+    }
+    return maxSec;
+  }
+
+  /**
+   * Mark an explicit #EXT-X-DISCONTINUITY boundary: anchors the upcoming muxer
+   * epoch cleanly at the end of the current unified timeline.
+   */
+  function beginDiscontinuity() {
+    if (tracksByHandler.size === 0) return;
+    epochBaseSec = getMaxTimelineSec();
+    epochGeneration++;
+    syncStats.discontinuities++;
+    for (const track of tracksByHandler.values()) {
+      track.epochGeneration = -1;
+      track.epochShiftTicks = 0;
+    }
+  }
+
   function parseInitSegment(initBytes) {
     if (!initBytes || initBytes.byteLength < 16) return;
     const moov = findBox(initBytes, 0, initBytes.byteLength, 'moov');
@@ -443,7 +531,6 @@ export function createStandardMp4Builder({
     const view = new DataView(initBytes.buffer, initBytes.byteOffset, initBytes.byteLength);
     const moovChildren = iterBoxes(initBytes, moov.dataStart, moov.end);
 
-    // Parse mvex -> trex defaults first
     const mvex = moovChildren.find((b) => b.type === 'mvex');
     if (mvex) {
       const trexBoxes = iterBoxes(initBytes, mvex.dataStart, mvex.end).filter(
@@ -452,18 +539,15 @@ export function createStandardMp4Builder({
       for (const trex of trexBoxes) {
         if (trex.dataStart + 24 <= trex.end) {
           const trackId = view.getUint32(trex.dataStart + 4, false);
-          if (!trexDefaults.has(trackId)) {
-            trexDefaults.set(trackId, {
-              duration: view.getUint32(trex.dataStart + 12, false),
-              size: view.getUint32(trex.dataStart + 16, false),
-              flags: view.getUint32(trex.dataStart + 20, false),
-            });
-          }
+          trexDefaults.set(trackId, {
+            duration: view.getUint32(trex.dataStart + 12, false),
+            size: view.getUint32(trex.dataStart + 16, false),
+            flags: view.getUint32(trex.dataStart + 20, false),
+          });
         }
       }
     }
 
-    // Parse each trak (skip already-registered trackIds)
     const trakBoxes = moovChildren.filter((b) => b.type === 'trak');
     for (const trak of trakBoxes) {
       const tkhd = findBox(initBytes, trak.dataStart, trak.end, 'tkhd');
@@ -492,12 +576,22 @@ export function createStandardMp4Builder({
         }
       }
 
-      if (tracks.has(trackId)) continue;
-
       const mdhd = findBox(initBytes, mdia.dataStart, mdia.end, 'mdhd');
       const hdlr = findBox(initBytes, mdia.dataStart, mdia.end, 'hdlr');
       const minf = findBox(initBytes, mdia.dataStart, mdia.end, 'minf');
       if (!mdhd || !hdlr || !minf) continue;
+
+      const handlerType = readFourCC(initBytes, hdlr.dataStart + 8);
+      if (handlerType !== 'vide' && handlerType !== 'soun') {
+        continue;
+      }
+
+      // If we already have a canonical track for this handlerType (e.g. after a discontinuity
+      // created a fresh mux.js Transmuxer with potentially a new trackId), alias trackId to it!
+      if (tracksByHandler.has(handlerType)) {
+        tracks.set(trackId, tracksByHandler.get(handlerType));
+        continue;
+      }
 
       const mdhdVer = initBytes[mdhd.dataStart];
       const timescale =
@@ -509,11 +603,6 @@ export function createStandardMp4Builder({
           ? view.getUint16(mdhd.dataStart + 32, false)
           : view.getUint16(mdhd.dataStart + 20, false);
 
-      const handlerType = readFourCC(initBytes, hdlr.dataStart + 8);
-      if (handlerType !== 'vide' && handlerType !== 'soun') {
-        continue;
-      }
-
       const stbl = findBox(initBytes, minf.dataStart, minf.end, 'stbl');
       if (!stbl) continue;
       const stsd = findBox(initBytes, stbl.dataStart, stbl.end, 'stsd');
@@ -521,13 +610,19 @@ export function createStandardMp4Builder({
 
       const rawStsd = initBytes.subarray(stsd.start, stsd.end);
       const cleanStsd = sanitizeStsdBox(rawStsd);
+      const audioMeta =
+        handlerType === 'soun' ? inspectAudioStsd(cleanStsd) : { isAac: false, channelCount: 0 };
 
       const rawHdlr = new Uint8Array(initBytes.subarray(hdlr.start, hdlr.end));
-      const vmhdOrSmhd =
-        findBox(initBytes, minf.dataStart, minf.end, handlerType === 'vide' ? 'vmhd' : 'smhd');
+      const vmhdOrSmhd = findBox(
+        initBytes,
+        minf.dataStart,
+        minf.end,
+        handlerType === 'vide' ? 'vmhd' : 'smhd'
+      );
       const dinf = findBox(initBytes, minf.dataStart, minf.end, 'dinf');
 
-      tracks.set(trackId, {
+      const trackState = {
         trackId,
         handlerType,
         timescale: timescale || (handlerType === 'vide' ? 90000 : 48000),
@@ -535,6 +630,8 @@ export function createStandardMp4Builder({
         matrix,
         widthFixed,
         heightFixed,
+        isAac: audioMeta.isAac,
+        channelCount: audioMeta.channelCount,
         hdlrBox: rawHdlr,
         mediaHeaderBox: vmhdOrSmhd
           ? new Uint8Array(initBytes.subarray(vmhdOrSmhd.start, vmhdOrSmhd.end))
@@ -543,6 +640,12 @@ export function createStandardMp4Builder({
           ? new Uint8Array(initBytes.subarray(dinf.start, dinf.end))
           : buildDefaultDinf(),
         stsdBox: cleanStsd,
+
+        // Timeline / tfdt sync state
+        firstStartTicks: null,
+        firstStartSec: null,
+        epochGeneration: -1,
+        epochShiftTicks: 0,
 
         // Accumulated sample metadata
         sampleCount: 0,
@@ -555,14 +658,15 @@ export function createStandardMp4Builder({
         syncSamples: [],
         chunkOffsetsInMdat: [],
         chunkSampleCounts: [],
-      });
-    }
+      };
 
-    initParsed = tracks.size > 0;
+      tracks.set(trackId, trackState);
+      tracksByHandler.set(handlerType, trackState);
+    }
   }
 
   function recordSampleTiming(track, duration, cto) {
-    const dur = Math.max(0, duration | 0);
+    const dur = Math.max(1, Math.round(duration));
     track.totalDuration += dur;
 
     const lastStts = track.sttsRuns[track.sttsRuns.length - 1];
@@ -583,7 +687,79 @@ export function createStandardMp4Builder({
     }
   }
 
-  function feedFragment(fragmentBytes) {
+  /**
+   * Adjust the immediately preceding video sample's stts duration by `deltaTicks`
+   * to keep every fragment locked to its exact tfdt decode timestamp.
+   * Returns any unapplied residual negative ticks (when overlap exceeded 1 frame).
+   */
+  function adjustLastSampleDuration(track, deltaTicks) {
+    if (deltaTicks === 0 || track.sttsRuns.length === 0) return 0;
+    const lastRun = track.sttsRuns[track.sttsRuns.length - 1];
+    const desired = lastRun.delta + deltaTicks;
+    const clamped = Math.max(1, desired);
+    const applied = clamped - lastRun.delta;
+    const residual = deltaTicks - applied;
+
+    if (applied === 0) return residual;
+
+    if (lastRun.count === 1) {
+      lastRun.delta = clamped;
+      // Coalesce with previous run if deltas now match
+      if (track.sttsRuns.length >= 2) {
+        const prev = track.sttsRuns[track.sttsRuns.length - 2];
+        if (prev.delta === clamped) {
+          prev.count += 1;
+          track.sttsRuns.pop();
+        }
+      }
+    } else {
+      lastRun.count--;
+      track.sttsRuns.push({ count: 1, delta: clamped });
+    }
+
+    track.totalDuration += applied;
+    syncStats.videoAdjustments++;
+    return residual;
+  }
+
+  /**
+   * Insert `frameCount` silent AAC-LC frames into mdat & sample tables to fill an audio gap.
+   */
+  function insertSilentAacFrames(track, frameCount, frameDuration) {
+    const safeCount = Math.min(MAX_SILENT_AAC_FRAMES_PER_GAP, Math.max(0, frameCount));
+    if (safeCount <= 0) return;
+
+    const silentFrame = track.channelCount === 1 ? SILENT_AAC_MONO : SILENT_AAC_STEREO;
+    const frameLen = silentFrame.byteLength;
+    const batchBuf = new Uint8Array(safeCount * frameLen);
+    for (let i = 0; i < safeCount; i++) {
+      batchBuf.set(silentFrame, i * frameLen);
+    }
+
+    track.chunkOffsetsInMdat.push(mdatPayloadSize);
+    track.chunkSampleCounts.push(safeCount);
+    appendMdatSlice(batchBuf);
+
+    for (let i = 0; i < safeCount; i++) {
+      track.sampleCount++;
+      track.sampleSizes.push(frameLen);
+      recordSampleTiming(track, frameDuration, 0);
+    }
+    syncStats.audioSilentFramesAdded += safeCount;
+  }
+
+  function parseTfdt(bytes, traf, view) {
+    const tfdt = findBox(bytes, traf.dataStart, traf.end, 'tfdt');
+    if (!tfdt || tfdt.dataStart + 8 > tfdt.end) return null;
+    const ver = bytes[tfdt.dataStart];
+    if (ver === 1) {
+      if (tfdt.dataStart + 12 > tfdt.end) return null;
+      return readUint64(view, tfdt.dataStart + 4);
+    }
+    return view.getUint32(tfdt.dataStart + 4, false);
+  }
+
+  function feedFragment(fragmentBytes, { prependedVideoTicks = 0 } = {}) {
     if (disposed) throw new Error('Standard MP4 builder 已被释放。');
     if (!fragmentBytes || fragmentBytes.byteLength < 16) return;
 
@@ -594,8 +770,7 @@ export function createStandardMp4Builder({
       fragmentBytes.byteLength
     );
 
-    // If an init moov happens to be bundled inside fragmentBytes, parse it once
-    if (!initParsed) {
+    if (tracks.size === 0) {
       const embeddedMoov = topBoxes.find((b) => b.type === 'moov');
       if (embeddedMoov) {
         parseInitSegment(fragmentBytes);
@@ -606,7 +781,6 @@ export function createStandardMp4Builder({
       const moof = topBoxes[i];
       if (moof.type !== 'moof') continue;
 
-      // Find the mdat immediately following this moof (used as fallback when data_offset is absent)
       let followingMdat = null;
       for (let j = i + 1; j < topBoxes.length; j++) {
         if (topBoxes[j].type === 'mdat') {
@@ -633,17 +807,14 @@ export function createStandardMp4Builder({
         const track = tracks.get(trackId);
         if (!track) continue;
 
+        const rawTfdt = parseTfdt(fragmentBytes, traf, view);
+
         const trexDef = trexDefaults.get(trackId) || { duration: 0, size: 0, flags: 0 };
         let tfhdPos = tfhd.dataStart + 8;
 
         let baseDataOffset = moof.start;
-        if (tfhdFlags & 0x000001) {
-          // base-data-offset-present (rare in fMP4; relative to file, usually absent)
-          tfhdPos += 8;
-        }
-        if (tfhdFlags & 0x000002) {
-          tfhdPos += 4; // sample-description-index
-        }
+        if (tfhdFlags & 0x000001) tfhdPos += 8;
+        if (tfhdFlags & 0x000002) tfhdPos += 4;
         let defaultDuration = trexDef.duration;
         if (tfhdFlags & 0x000008) {
           defaultDuration = view.getUint32(tfhdPos, false);
@@ -664,10 +835,11 @@ export function createStandardMp4Builder({
           (b) => b.type === 'trun'
         );
 
+        let tfdtAppliedToTraf = false;
+
         for (const trun of trunBoxes) {
           if (trun.dataStart + 8 > trun.end) continue;
 
-          const trunVer = fragmentBytes[trun.dataStart];
           const trunFlags =
             (fragmentBytes[trun.dataStart + 1] << 16) |
             (fragmentBytes[trun.dataStart + 2] << 8) |
@@ -699,11 +871,10 @@ export function createStandardMp4Builder({
             continue;
           }
 
-          // Record chunk metadata before appending samples
-          track.chunkOffsetsInMdat.push(mdatPayloadSize);
-          track.chunkSampleCounts.push(sampleCount);
-
-          let trunPayloadBytes = 0;
+          // Parse trun sample metadata first so we can reconcile tfdt (e.g. skip overlapping audio
+          // or mux.js GOP-fusion duplicate video frames)
+          const parsedSamples = new Array(sampleCount);
+          let totalTrunPayloadBytes = 0;
 
           for (let s = 0; s < sampleCount; s++) {
             let duration = defaultDuration;
@@ -724,38 +895,133 @@ export function createStandardMp4Builder({
               trunPos += 4;
             }
             if (hasCto) {
-              cto =
-                trunVer === 1
-                  ? view.getInt32(trunPos, false)
-                  : view.getInt32(trunPos, false); // read signed to handle negative CTO safely
+              cto = view.getInt32(trunPos, false);
               trunPos += 4;
             }
 
-            track.sampleCount++;
-            track.sampleSizes.push(size);
-            recordSampleTiming(track, duration, cto);
+            parsedSamples[s] = { duration, size, flags, cto };
+            totalTrunPayloadBytes += size;
+          }
 
-            if (track.handlerType === 'vide') {
-              // ISO/IEC 14496-12: sample_is_non_sync_sample is bit 16 (0x00010000)
-              const isNonSync = ((flags >>> 16) & 1) === 1;
-              if (!isNonSync) {
-                track.syncSamples.push(track.sampleCount);
+          // Strip mux.js GOP-fusion duplicate leading video frames when present
+          let skipLeadingSamples = 0;
+          let effectiveRawTfdt = rawTfdt;
+          if (
+            !tfdtAppliedToTraf &&
+            track.handlerType === 'vide' &&
+            track.sampleCount > 0 &&
+            prependedVideoTicks > 0 &&
+            sampleCount > 1
+          ) {
+            let skippedDur = 0;
+            while (
+              skipLeadingSamples < sampleCount - 1 &&
+              skippedDur + parsedSamples[skipLeadingSamples].duration <= prependedVideoTicks + 90
+            ) {
+              skippedDur += parsedSamples[skipLeadingSamples].duration;
+              skipLeadingSamples++;
+            }
+            if (skippedDur > 0 && effectiveRawTfdt !== null) {
+              effectiveRawTfdt += skippedDur;
+              syncStats.videoAdjustments++;
+            }
+          }
+
+          // Reconcile tfdt timeline alignment once per traf
+          let pendingNegVideoTicks = 0;
+
+          if (!tfdtAppliedToTraf && effectiveRawTfdt !== null) {
+            tfdtAppliedToTraf = true;
+            const epochOffsetTicks = Math.round(epochBaseSec * track.timescale);
+
+            if (track.epochGeneration !== epochGeneration) {
+              track.epochGeneration = epochGeneration;
+              track.epochShiftTicks = 0;
+            }
+
+            const targetStartTicks = epochOffsetTicks + effectiveRawTfdt + track.epochShiftTicks;
+
+            if (track.firstStartTicks === null) {
+              track.firstStartTicks = targetStartTicks;
+              track.firstStartSec = targetStartTicks / track.timescale;
+            } else if (track.sampleCount > 0) {
+              const currentEndTicks = track.firstStartTicks + track.totalDuration;
+              let driftTicks = targetStartTicks - currentEndTicks;
+              const driftSec = driftTicks / track.timescale;
+
+              // Detect unmarked timestamp reset / large jump (e.g. missing #EXT-X-DISCONTINUITY)
+              if (driftSec < -2.0 || driftSec > 30.0) {
+                track.epochShiftTicks -= driftTicks;
+                driftTicks = 0;
+              }
+
+              if (driftTicks !== 0) {
+                if (track.handlerType === 'vide') {
+                  pendingNegVideoTicks = adjustLastSampleDuration(track, driftTicks);
+                } else if (track.handlerType === 'soun') {
+                  const frameDur = parsedSamples[0]?.duration || 1024;
+                  if (driftTicks >= frameDur && track.isAac) {
+                    const missingFrames = Math.floor(driftTicks / frameDur);
+                    insertSilentAacFrames(track, missingFrames, frameDur);
+                  } else if (driftTicks <= -frameDur) {
+                    const overlapFrames = Math.min(
+                      sampleCount - 1,
+                      Math.floor(-driftTicks / frameDur)
+                    );
+                    if (overlapFrames > 0) {
+                      skipLeadingSamples = overlapFrames;
+                      syncStats.audioOverlapFramesSkipped += overlapFrames;
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // Compute payload slice range (skipping any trimmed leading overlapping audio bytes)
+          let skippedBytes = 0;
+          for (let s = 0; s < skipLeadingSamples; s++) {
+            skippedBytes += parsedSamples[s].size;
+          }
+
+          const keptCount = sampleCount - skipLeadingSamples;
+          const keptPayloadBytes = totalTrunPayloadBytes - skippedBytes;
+          const sliceStart = sampleStartOffset + skippedBytes;
+          const sliceEnd = Math.min(fragmentBytes.byteLength, sliceStart + keptPayloadBytes);
+          const actualLen = sliceEnd - sliceStart;
+
+          if (keptCount > 0 && actualLen > 0) {
+            track.chunkOffsetsInMdat.push(mdatPayloadSize);
+            track.chunkSampleCounts.push(keptCount);
+
+            for (let s = skipLeadingSamples; s < sampleCount; s++) {
+              const sp = parsedSamples[s];
+              let dur = sp.duration;
+              if (pendingNegVideoTicks < 0 && dur > 1) {
+                const shrink = Math.min(dur - 1, -pendingNegVideoTicks);
+                dur -= shrink;
+                pendingNegVideoTicks += shrink;
+              }
+
+              track.sampleCount++;
+              track.sampleSizes.push(sp.size);
+              recordSampleTiming(track, dur, sp.cto);
+
+              if (track.handlerType === 'vide') {
+                const isNonSync = ((sp.flags >>> 16) & 1) === 1;
+                if (!isNonSync) {
+                  track.syncSamples.push(track.sampleCount);
+                }
               }
             }
 
-            trunPayloadBytes += size;
+            const payloadCopy = new Uint8Array(actualLen);
+            payloadCopy.set(fragmentBytes.subarray(sliceStart, sliceEnd));
+            appendMdatSlice(payloadCopy);
           }
 
-          const sliceEnd = Math.min(fragmentBytes.byteLength, sampleStartOffset + trunPayloadBytes);
-          const actualLen = sliceEnd - sampleStartOffset;
-          if (actualLen > 0) {
-            // Copy ONLY the raw payload bytes so the fragment container + moof can be GC'd
-            const payloadCopy = new Uint8Array(actualLen);
-            payloadCopy.set(fragmentBytes.subarray(sampleStartOffset, sliceEnd));
-            appendMdatSlice(payloadCopy);
-            if (dataOffset === null && implicitMdatCursor >= 0) {
-              implicitMdatCursor += actualLen;
-            }
+          if (dataOffset === null && implicitMdatCursor >= 0) {
+            implicitMdatCursor += totalTrunPayloadBytes;
           }
         }
       }
@@ -763,22 +1029,30 @@ export function createStandardMp4Builder({
   }
 
   function buildMoovBox(activeTracks, mdatDataAbsOffset, useCo64) {
-    let maxMovieDurationMs = 0;
-
+    let minStartSec = Infinity;
     for (const track of activeTracks) {
-      const durMs = Math.round((track.totalDuration / track.timescale) * MOVIE_TIMESCALE);
-      if (durMs > maxMovieDurationMs) maxMovieDurationMs = durMs;
+      const startSec = track.firstStartSec ?? 0;
+      if (startSec < minStartSec) minStartSec = startSec;
     }
+    if (!Number.isFinite(minStartSec)) minStartSec = 0;
+
+    let maxMovieDurationMs = 0;
+    const trackTimings = activeTracks.map((track) => {
+      const startSec = track.firstStartSec ?? 0;
+      const delayMs = Math.max(0, Math.round((startSec - minStartSec) * MOVIE_TIMESCALE));
+      const mediaDurMs = Math.round((track.totalDuration / track.timescale) * MOVIE_TIMESCALE);
+      const totalTrackMs = delayMs + mediaDurMs;
+      if (totalTrackMs > maxMovieDurationMs) maxMovieDurationMs = totalTrackMs;
+      return { delayMs, mediaDurMs, totalTrackMs };
+    });
 
     const mvhdBox = buildMvhdBox(maxMovieDurationMs, activeTracks.length + 1);
     const trakBoxes = [];
 
     for (let idx = 0; idx < activeTracks.length; idx++) {
       const track = activeTracks[idx];
+      const { delayMs, mediaDurMs, totalTrackMs } = trackTimings[idx];
       const normalizedTrack = { ...track, trackId: idx + 1 };
-      const trackDurationMs = Math.round(
-        (track.totalDuration / track.timescale) * MOVIE_TIMESCALE
-      );
 
       const stblChildren = [track.stsdBox, buildSttsBox(track.sttsRuns)];
 
@@ -803,8 +1077,14 @@ export function createStandardMp4Builder({
       const stblBox = makeBox('stbl', ...stblChildren);
       const minfBox = makeBox('minf', track.mediaHeaderBox, track.dinfBox, stblBox);
       const mdiaBox = makeBox('mdia', buildMdhdBox(track), track.hdlrBox, minfBox);
-      const trakBox = makeBox('trak', buildTkhdBox(normalizedTrack, trackDurationMs), mdiaBox);
-      trakBoxes.push(trakBox);
+
+      const trakChildren = [buildTkhdBox(normalizedTrack, totalTrackMs)];
+      if (delayMs >= 10) {
+        trakChildren.push(buildEdtsBox(delayMs, mediaDurMs));
+      }
+      trakChildren.push(mdiaBox);
+
+      trakBoxes.push(makeBox('trak', ...trakChildren));
     }
 
     return makeBox('moov', mvhdBox, ...trakBoxes);
@@ -815,10 +1095,10 @@ export function createStandardMp4Builder({
       const header = new Uint8Array(8);
       const view = new DataView(header.buffer);
       view.setUint32(0, (payloadSize + 8) >>> 0, false);
-      header[4] = 0x6d; // 'm'
-      header[5] = 0x64; // 'd'
-      header[6] = 0x61; // 'a'
-      header[7] = 0x74; // 't'
+      header[4] = 0x6d;
+      header[5] = 0x64;
+      header[6] = 0x61;
+      header[7] = 0x74;
       return header;
     }
 
@@ -836,9 +1116,11 @@ export function createStandardMp4Builder({
   return {
     feedInitSegment: parseInitSegment,
     feedFragment,
+    beginDiscontinuity,
+    getMaxTimelineSec,
 
     hasSamples() {
-      for (const track of tracks.values()) {
+      for (const track of tracksByHandler.values()) {
         if (track.sampleCount > 0) return true;
       }
       return false;
@@ -849,7 +1131,7 @@ export function createStandardMp4Builder({
 
       flushMdatChunks(true);
 
-      const activeTracks = Array.from(tracks.values())
+      const activeTracks = Array.from(tracksByHandler.values())
         .filter((t) => t.sampleCount > 0)
         .sort((a, b) => {
           if (a.handlerType !== b.handlerType) {
@@ -866,7 +1148,6 @@ export function createStandardMp4Builder({
       const ftypBox = buildFtypBox();
       const mdatHeader = buildMdatHeader(mdatPayloadSize);
 
-      // Pass 1: measure moov size to compute exact faststart mdat absolute offset
       let useCo64 = mdatPayloadSize > UINT32_MAX - 1024 * 1024;
       let moovMeasure = buildMoovBox(activeTracks, 0, useCo64);
       let mdatDataAbsOffset = ftypBox.byteLength + moovMeasure.byteLength + mdatHeader.byteLength;
@@ -877,17 +1158,16 @@ export function createStandardMp4Builder({
         mdatDataAbsOffset = ftypBox.byteLength + moovMeasure.byteLength + mdatHeader.byteLength;
       }
 
-      // Pass 2: build final moov with exact stco/co64 absolute file offsets
       const moovBox = buildMoovBox(activeTracks, mdatDataAbsOffset, useCo64);
       const headerTotalBytes = ftypBox.byteLength + moovBox.byteLength + mdatHeader.byteLength;
       const totalBytes = headerTotalBytes + mdatPayloadSize;
 
       const finalParts = [ftypBox, moovBox, mdatHeader, ...mdatParts];
 
-      // Release internal references immediately
       mdatParts = [];
       pendingMdatChunks = [];
       tracks.clear();
+      tracksByHandler.clear();
       trexDefaults.clear();
       disposed = true;
 
@@ -899,6 +1179,7 @@ export function createStandardMp4Builder({
         parts: finalParts,
         totalBytes,
         trackCount: activeTracks.length,
+        syncStats: { ...syncStats },
       };
     },
 
@@ -908,6 +1189,7 @@ export function createStandardMp4Builder({
       pendingMdatChunks = [];
       pendingMdatBytes = 0;
       tracks.clear();
+      tracksByHandler.clear();
       trexDefaults.clear();
     },
   };
